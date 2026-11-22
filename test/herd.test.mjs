@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   parseTagList, summarizeAll, pastureCounts, headMismatch, gainReport, parseCSV, guessColumns, readWeights,
-  calvesInPasture, calfCSV, lbsPerHead,
+  calvesInPasture, calfCSV, lbsPerHead, bullOf,
 } from '../src/herd.js';
 import { tagKey } from '../src/util.js';
 import { OUT_PASTURE } from '../src/constants.js';
@@ -92,6 +92,21 @@ check('skips empty rows', () => assert.equal(read.skipped, 1));
 check('reads US date', () => assert.equal(new Date(read.weights[0].at).getDate(), 18));
 check('kg to lb', () => assert.equal(readWeights([['7', '100']], { tag: 0, weight: 1, date: -1, time: -1 }, { unit: 'kg' }).weights[0].weight, 220.5));
 check('semicolon files', () => assert.deepEqual(parseCSV('VID;Weight\n5;300')[1], ['5', '300']));
+
+// --- bulls ---
+check('bull marked at the chute', () => assert.equal(bullOf([calf('process', 1, day(1), { bull: 'marked' })]), 'marked'));
+check('bull castrated at the chute', () => assert.equal(bullOf([calf('process', 1, day(1), { bull: 'castrated' })]), 'castrated'));
+check('marked at chute, cut later by a cowboy', () => assert.equal(bullOf([
+  calf('process', 1, day(1), { bull: 'marked' }), calf('pull', 1, day(5), { diagnosis: 'Bull Castrated', treatment: 'Castration – Bio-Mycin' })]), 'castrated'));
+check('marked by a cowboy', () => assert.equal(bullOf([calf('pull', 1, day(5), { diagnosis: 'Bull Marked' })]), 'marked'));
+check('not a bull', () => assert.equal(bullOf([calf('process', 1, day(1)), calf('pull', 1, day(3), { diagnosis: 'Respiratory' })]), ''));
+check('bull column in calf CSV', () => {
+  const out = calfCSV(summarizeAll([calf('process', 7, day(1), { bull: 'castrated', weight: 400 })]));
+  const [head, row] = out.split('\n');
+  const i = head.split(',').indexOf('Bull');
+  assert.ok(i > 0);
+  assert.equal(row.split(',')[i].replace(/"/g, ''), 'castrated');
+});
 
 if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
 console.log('\nall herd tests passed');

@@ -287,3 +287,5 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 .tab-icon { font-size: 21px; }
 .batch-row > div:first-child, .count-row > div:first-child { flex: 1; min-width: 0; }
 .count-row { flex-wrap: nowrap; }
+.bull-row { display: flex; gap: 8px; margin: 10px 0 12px; }
+.chip.bull { flex: 1; text-align: center; min-height: 48px; }

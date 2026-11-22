@@ -15,7 +15,9 @@ import {
   gainReport, feedReport, calfCSV, feedCSV, ledgerCSV, parseCSV, guessColumns, readWeights,
 } from './herd.js';
 
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
+const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
+const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
 
 let store;
 const state = {
@@ -1630,6 +1632,15 @@ function renderChuteRunning(main, c) {
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); saveChuteCalf(); } } }) : null;
   const tagInfo = h('div', { id: 'chuteTagInfo', class: 'muted small' });
   const treatBox = h('div', { id: 'treatBox' });
+  const bullBox = h('div', { id: 'bullBox', class: 'bull-row' });
+  // A bull at processing: mark him or cut him right here, without leaving the chute.
+  function drawBull() {
+    if (job !== 'process') return bullBox.replaceChildren();
+    bullBox.replaceChildren(...BULL_CHOICES.map(([k, label]) => h('button', {
+      class: 'chip bull' + (f.bull === k ? ' on' : ''), id: `bull-${k}`,
+      onclick: () => { f.bull = f.bull === k ? '' : k; saveChute(); drawBull(); },
+    }, f.bull === k ? `✓ ${label}` : label)));
+  }
   function showTagInfo() {
     const n = cleanTagNum(f.tag || '');
     const calf = n ? calfOf(n) : null;
@@ -1659,12 +1670,13 @@ function renderChuteRunning(main, c) {
     tag, tagInfo,
     h('label', { class: 'lbl' }, 'Weight'), weight,
     askTemp ? [h('label', { class: 'lbl' }, 'Temperature °F'), temp] : null,
-    treatBox,
+    treatBox, bullBox,
     h('div', { id: 'chuteError' }),
     h('button', { class: 'btn save', id: 'chuteSave', onclick: () => saveChuteCalf() }, sequential ? 'Save · next calf' : 'Save'),
     h('p', { class: 'muted small' }, 'Pressing Enter (or Done) on the last box saves. With the scale paired as a keyboard, the weight saves itself.')));
   showTagInfo();
   drawTreat();
+  drawBull();
 
   if (job === 'process' && c.batchId) bulkAdd(main, c, batch);
 
@@ -1702,7 +1714,7 @@ function saveChuteCalf(opts = {}) {
   if (c.job === 'process') {
     const batch = state.all.find((x) => x.id === c.batchId) || {};
     const treated = !!(batch.drug && f.treatNow && f.treatNow());
-    e = calfEntry('process', tag, { batchId: c.batchId, weight: w, temp: t, treatment: treated ? batch.drug : '', dose: treated ? doseFor(batch.drug) : '' });
+    e = calfEntry('process', tag, { batchId: c.batchId, weight: w, temp: t, treatment: treated ? batch.drug : '', dose: treated ? doseFor(batch.drug) : '', ...(f.bull ? { bull: f.bull } : {}) });
   } else if (c.job === 'implant') {
     e = calfEntry('implant', tag, { which: c.implant.which, product: c.implant.product, weight: w });
   } else if (c.job === 'weigh') {
@@ -1713,7 +1725,7 @@ function saveChuteCalf(opts = {}) {
   put(e);
   c.recent = [{ id: e.id }, ...(c.recent || [])].slice(0, 15);
   const next = c.job === 'process' ? String(Number(tag) + 1) : '';
-  c.form = { tag: next, weight: '', temp: '', treat: null };
+  c.form = { tag: next, weight: '', temp: '', treat: null, bull: '' };
   saveChute();
   render();
   return true;
@@ -1890,7 +1902,7 @@ function lifeLine(e) {
       const b = state.all.find((x) => x.id === e.batchId);
       const mass = b && b.batchType === 'mass';
       return { icon: mass ? '💉' : '🐂', title: mass ? `Mass treated: ${e.treatment}` : 'Processed',
-        sub: [w, Number.isFinite(e.temp) ? e.temp + '°' : '', !mass ? (e.treatment ? `got ${e.treatment}` : 'not treated') : 'no cowboy credited', !mass && b ? originLabel(b) : ''].filter(Boolean).join(' · '), tag };
+        sub: [w, Number.isFinite(e.temp) ? e.temp + '°' : '', !mass ? (e.treatment ? `got ${e.treatment}` : 'not treated') : 'no cowboy credited', BULL_LABEL[e.bull] || '', !mass && b ? originLabel(b) : ''].filter(Boolean).join(' · '), tag };
     }
     case 'implant': return { icon: '💊', title: `${e.which || 'Implant'} · ${e.product || 'product ?'}`, sub: w, tag };
     case 'weigh': return { icon: '⚖️', title: `Weighed ${w}`, sub: [e.stage, e.source === 'import' ? 'from scale file' : ''].filter(Boolean).join(' · '), tag };
@@ -1928,6 +1940,14 @@ function editEvent(e) {
   if (e.kind === 'process' && drug) {
     extra.push(h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: treated || undefined, onchange: (ev) => { treated = ev.target.checked; } }), ` Got ${drug}`));
   }
+  let bull = e.bull || '';
+  if (e.kind === 'process' && !(b && b.batchType === 'mass')) {
+    const row = h('div', { class: 'bull-row' });
+    const draw = () => row.replaceChildren(...BULL_CHOICES.map(([k, label]) => h('button', { class: 'chip bull' + (bull === k ? ' on' : ''),
+      onclick: () => { bull = bull === k ? '' : k; draw(); } }, bull === k ? `✓ ${label}` : label)));
+    draw();
+    extra.push(row);
+  }
   modal(`Fix ${seasonTag(e.tagNum)} · ${lifeLine(e).title}`, h('div', null,
     h('label', { class: 'lbl' }, 'Tag #'), tag,
     h('label', { class: 'lbl' }, 'Weight'), weight, extra,
@@ -1939,7 +1959,7 @@ function editEvent(e) {
       if (!weightOk(w)) { toast('That weight looks off'); return false; }
       const upd = { ...cleanEntry(e), tagNum: n, tagKey: tagKey(e.season, n), weight: w, editedBy: myEmail(), editedAt: Date.now() };
       if (e.kind === 'implant') upd.product = product;
-      if (e.kind === 'process') { upd.treatment = treated ? drug : ''; upd.dose = treated ? e.dose || doseFor(drug) : ''; }
+      if (e.kind === 'process') { upd.treatment = treated ? drug : ''; upd.dose = treated ? e.dose || doseFor(drug) : ''; upd.bull = bull; }
       put(upd);
       toast('Saved');
       setTimeout(render, 0);
@@ -2017,6 +2037,16 @@ function renderLookup(main) {
     h('div', { class: 'row' }, num, mic), sayBox, heard), results);
   drawLookup(results);
 
+  // Watch list: bulls marked (at the chute or by a cowboy) that haven't been cut yet
+  const marked = [...state.calves.values()].filter((s) => s.bull === 'marked' && s.status === 'alive')
+    .sort((a, b) => Number(a.tag) - Number(b.tag));
+  if (marked.length) {
+    main.append(h('section', { class: 'card' },
+      h('label', { class: 'lbl' }, `Bulls marked, not cut yet (${marked.length})`),
+      h('div', { class: 'chips' }, marked.map((s) => h('button', { class: 'chip', onclick: () => { L.num = s.tag; render(); window.scrollTo(0, 0); } },
+        `${s.tag}${s.pasture ? ' · ' + s.pasture : ''}`)))));
+  }
+
   // Watch list: calves pulled more than once
   const multi = [...state.byTag.values()].filter((l) => l.filter((e) => e.kind === 'pull').length >= 2 && !l.some((e) => e.kind === 'death'))
     .sort((a, b) => b[b.length - 1].at - a[a.length - 1].at).slice(0, 30);
@@ -2074,6 +2104,7 @@ function drawLookup(el) {
         fact('Gain since arrival', fmtAdg(calf.gain.sinceArrival)),
         fact('Gain since last weight', fmtAdg(calf.gain.sinceLast)),
         fact('Times pulled', String(calf.pulls.length)),
+        calf.bull ? fact('Bull', cap(calf.bull)) : null,
         calf.massTreatments.length ? fact('Treated at processing / mass', calf.massTreatments.map((m) => `${m.treatment} ${fmtDay(m.at)}`).join(', ')) : null),
       calf.status === 'alive' ? actions : null),
     h('section', { class: 'card' },

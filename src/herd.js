@@ -83,6 +83,16 @@ export function gainOf(weights) {
   return { sinceArrival: perDay(first, last), sinceLast: perDay(prev, last) };
 }
 
+// Bull status from the chute (processing) and from doctoring: 'castrated', 'marked' or ''.
+const CASTRATED_DX = ['Bull Castrated', 'Bull'];
+export function bullOf(events) {
+  const cut = events.some((e) => (e.kind === 'process' && e.bull === 'castrated')
+    || (e.kind === 'pull' && (CASTRATED_DX.includes(e.diagnosis) || /castrat/i.test(e.treatment || ''))));
+  if (cut) return 'castrated';
+  const marked = events.some((e) => (e.kind === 'process' && e.bull === 'marked') || (e.kind === 'pull' && e.diagnosis === 'Bull Marked'));
+  return marked ? 'marked' : '';
+}
+
 export const purchaseMs = (batch) => {
   if (!batch || !batch.purchaseDate) return null;
   const t = new Date(batch.purchaseDate + 'T12:00').getTime();
@@ -104,6 +114,7 @@ export function summarizeCalf(events, { batches = new Map(), ledger = [] } = {})
   const implants = evs.filter((e) => e.kind === 'implant');
   const weights = weightsOf(evs);
   const gain = gainOf(weights);
+  const bull = bullOf(evs);
 
   // Where the calf was last seen by tag.
   let pasture = '';
@@ -131,7 +142,7 @@ export function summarizeCalf(events, { batches = new Map(), ledger = [] } = {})
   const purchasedAt = purchaseMs(arrival);
   return {
     tag, events: evs, arrival, purchasedAt, processedAt: proc.length ? proc[0].at : null,
-    massTreatments, pulls, death, sale, implants, weights, gain, status,
+    massTreatments, pulls, death, sale, implants, weights, gain, status, bull,
     pasture: status === 'alive' ? pasture : '', pastureUnconfirmed: status === 'alive' && unconfirmed,
     arrivalWeight: weights.length ? weights[0].weight : null,
     lastWeight: weights.length ? weights[weights.length - 1].weight : null,
@@ -282,6 +293,7 @@ export function calfCSV(summaries, nameOf = (x) => x) {
     ['Invoice #', (s) => (s.arrival && s.arrival.invoice) || ''],
     ['Processed', (s) => d(s.processedAt)],
     ['Mass treatment', (s) => s.massTreatments.map((m) => m.treatment).join(' | ')],
+    ['Bull', (s) => s.bull || ''],
     ['Arrival weight (lb)', (s) => s.arrivalWeight ?? ''],
     ['Latest weight (lb)', (s) => (s.weights.length > 1 ? s.lastWeight : '')],
     ['Latest weight date', (s) => (s.weights.length > 1 ? d(s.weights[s.weights.length - 1].at) : '')],
