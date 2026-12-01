@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   parseTagList, summarizeAll, pastureCounts, headMismatch, gainReport, parseCSV, guessColumns, readWeights,
-  calvesInPasture, calfCSV, lbsPerHead, bullOf,
+  calvesInPasture, calfCSV, lbsPerHead, bullOf, feedReport, feedCSV,
 } from '../src/herd.js';
 import { tagKey } from '../src/util.js';
 import { OUT_PASTURE } from '../src/constants.js';
@@ -72,6 +72,12 @@ check('mismatch: 5% and 5 head', () => assert.equal(headMismatch(100, 90), true)
 check('mismatch: tiny pasture', () => assert.equal(headMismatch(8, 4), false));
 check('mismatch: unknown app count', () => assert.equal(headMismatch(null, 40), false));
 check('lbs per head prefers driver count', () => assert.equal(lbsPerHead({ lbs: 1000, head: 50, appHead: 40 }), 20));
+const fr0 = feedReport([
+  { kind: 'feed', pasture: 'P1', lbs: 1000, head: 50, at: 1 },
+  { kind: 'feed', pasture: 'P1', lbs: 0, head: 50, at: 2 },
+]);
+check('0 lb feed entry is not counted as a feeding', () => assert.deepEqual(fr0.get('P1'), { lbs: 1000, loads: 1, headDays: 50 }));
+check('0 lb feed entry is in the feed CSV', () => assert.match(feedCSV([{ kind: 'feed', pasture: 'P1', lbs: 0, head: 50, at: 2 }]), /P1,0,50/));
 
 // --- reports ---
 const rep = gainReport(sums, (e) => e.split('@')[0]);

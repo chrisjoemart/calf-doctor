@@ -15,7 +15,7 @@ import {
   gainReport, feedReport, calfCSV, feedCSV, ledgerCSV, parseCSV, guessColumns, readWeights,
 } from './herd.js';
 
-const VERSION = '0.6.2';
+const VERSION = '0.6.3';
 const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
 const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
 
@@ -2136,9 +2136,10 @@ function renderFeed(main) {
     h('div', { class: 'list' }, pastures().map((p) => {
       const c = (cnt.get(p) || {}).count;
       const lbs = fedToday.get(p);
-      return h('button', { class: 'entry pasture-btn' + (lbs ? ' fed' : ''), onclick: () => feedForm(p) },
+      const done = fedToday.has(p);
+      return h('button', { class: 'entry pasture-btn' + (done ? ' fed' : ''), onclick: () => feedForm(p) },
         h('div', { class: 'entry-top' }, h('strong', null, p), h('span', { class: 'small' }, c === null || c === undefined ? 'not counted' : `${c} head`)),
-        lbs ? h('div', { class: 'small fed-line' }, `✓ Fed today: ${lbs.toLocaleString()} lb`) : null);
+        done ? h('div', { class: 'small fed-line' }, lbs ? `✓ Fed today: ${lbs.toLocaleString()} lb` : '✓ No feed needed today (0 lb)') : null);
     }))));
   main.append(h('section', { class: 'card' },
     h('label', { class: 'lbl' }, `Fed today (${todays.length})`),
@@ -2150,7 +2151,7 @@ function feedRow(f) {
   const per = lbsPerHead(f);
   const tap = canEdit(f) ? () => feedForm(f.pasture, f) : null;
   return h(tap ? 'button' : 'div', { class: 'entry', onclick: tap || undefined },
-    h('div', { class: 'entry-top' }, h('strong', null, `${f.pasture} · ${Number(f.lbs).toLocaleString()} lb`), h('span', { class: 'muted small' }, fmtWhen(f.at), f._pending ? ' · ⏳' : '')),
+    h('div', { class: 'entry-top' }, h('strong', null, `${f.pasture} · ${Number(f.lbs) ? `${Number(f.lbs).toLocaleString()} lb` : '0 lb (no feed)'}`), h('span', { class: 'muted small' }, fmtWhen(f.at), f._pending ? ' · ⏳' : '')),
     h('div', { class: 'muted small' }, [
       f.head ? `${f.head} head` : '', f.headMismatch ? `app had ${f.appHead}` : '', per ? `${per.toFixed(1)} lb/head` : '', nameOf(f.enteredBy),
     ].filter(Boolean).join(' · ')));
@@ -2168,18 +2169,20 @@ function feedForm(pasture, existing, draft) {
       : newEntry('feed', { pasture, lbs: L, head: H, appHead: known ? appHead : null, headMismatch: mismatch });
     put(e);
     const per = lbsPerHead(e);
-    toast(`Saved ${L.toLocaleString()} lb for ${pasture}${per ? ` · ${per.toFixed(1)} lb/head` : ''}`);
+    toast(L === 0 ? `Saved: no feed for ${pasture} (0 lb)` : `Saved ${L.toLocaleString()} lb for ${pasture}${per ? ` · ${per.toFixed(1)} lb/head` : ''}`);
     setTimeout(render, 0);
   };
+  const zeroBtn = h('button', { class: 'btn', type: 'button', style: { margin: '8px 0 4px', width: '100%' }, onclick: () => { lbs.value = '0'; head.focus(); } }, 'No feed needed (0 lb)');
   const close = modal(`Feed · ${pasture}`, h('div', null,
-    h('label', { class: 'lbl' }, 'Pounds fed'), lbs,
+    h('label', { class: 'lbl' }, 'Pounds fed'), lbs, zeroBtn,
     h('label', { class: 'lbl' }, 'Head fed'), head,
     h('p', { class: 'muted small' }, known ? `The app has ${appHead} head in ${pasture}.` : `${pasture} hasn't been counted in the app yet.`),
     existing ? h('p', { class: 'muted small' }, `Entered by ${nameOf(existing.enteredBy)} · ${fmtWhen(existing.at)}`) : null), [
     { label: existing ? 'Save changes' : 'Save', kind: 'primary', fn: () => {
-      const L = Number(lbs.value.replace(/[^\d.]/g, ''));
+      const raw = lbs.value.replace(/[^\d.]/g, '');
+      const L = raw === '' ? NaN : Number(raw);
       const H = head.value.trim() ? Number(head.value.replace(/\D/g, '')) : null;
-      if (!Number.isFinite(L) || L <= 0 || L > 200000) { toast('Enter the pounds fed'); return false; }
+      if (!Number.isFinite(L) || L < 0 || L > 200000) { toast('Enter the pounds fed (0 if no feed)'); return false; }
       if (H !== null && (!Number.isFinite(H) || H <= 0)) { toast('Head count looks off'); return false; }
       if (known && H !== null && headMismatch(appHead, H) && !(existing && existing.head === H)) {
         setTimeout(() => modal('Double-check the head count', h('p', null, `You counted ${H} head. The app has ${appHead} in ${pasture}. Both numbers get saved either way.`), [

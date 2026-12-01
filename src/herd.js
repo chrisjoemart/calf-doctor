@@ -264,9 +264,13 @@ export function feedReport(entries, { from = 0, to = Infinity } = {}) {
   for (const e of entries) {
     if (e.kind !== 'feed' || e.at < from || e.at >= to) continue;
     const r = m.get(e.pasture) || { lbs: 0, loads: 0, headDays: 0 };
-    r.lbs += Number(e.lbs) || 0;
-    r.loads++;
-    r.headDays += e.head || e.appHead || 0;
+    const lbs = Number(e.lbs) || 0;
+    // A 0 lb entry means "checked, no feed needed": it's in the feed log but isn't a feeding.
+    if (lbs > 0) {
+      r.lbs += lbs;
+      r.loads++;
+      r.headDays += e.head || e.appHead || 0;
+    }
     m.set(e.pasture, r);
   }
   return m;
