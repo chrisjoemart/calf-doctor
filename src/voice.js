@@ -325,7 +325,7 @@ export function parseUtterance(raw, ctx = {}) {
   }
   result.temp = Number.isFinite(temp) && !result.noTemp ? temp : null;
 
-  // Christian's rule: under 103.5°F and nothing named -> Check No Treatment.
+  // Christian's rule: under TEMP_THRESHOLD (104.0°F) and nothing named -> Check No Treatment.
   if (!result.isDeath && !result.treatment && !result.hr3Ambiguous && result.temp !== null && result.temp < TEMP_THRESHOLD &&
       (!result.diagnosis || result.diagnosis === 'Respiratory')) {
     result.treatment = CNT;

@@ -1,7 +1,7 @@
 import { HR_STEPS, LEGACY_HR, RENAMED, CNT, TEMP_THRESHOLD } from './constants.js';
 
 // DRAFT protocol, built from what Christian has said so far:
-//  - under 103.5°F: no medication, record Check No Treatment
+//  - under 104.0°F: no medication, record Check No Treatment (TEMP_THRESHOLD)
 //  - respiratory goes Draxxin -> Baytril -> NuFlor
 //  - Bull Castrated -> castration, Bloat -> tube, Brainer -> thiamine
 // Warnings only suggest. They never stop a save.
@@ -24,6 +24,7 @@ export function hrIndex(treatment) {
 const hrOf = (e) => (Number.isInteger(e._hr) ? e._hr : hrIndex(e.treatment));
 
 export const drugName = (t) => (t && RENAMED[t]) || t || '';
+const T = TEMP_THRESHOLD.toFixed(1);
 
 /**
  * Shows entries saved under the old drug names (HR1 Draxxin, LR1 Bio-Mycin...) under the new
@@ -55,9 +56,11 @@ export function doseFrom(dosages, t) {
 /**
  * history: earlier entries for this tag (any order), excluding the one being edited.
  * form: { kind, temp (number|null), treatment, diagnosis }
+ * prior: treatments given at the chute (processing or mass treatment) as { treatment, at }.
+ *   They count as protocol steps (a Draxxin at processing is step 1), but never as pulls.
  * Returns { warnings: string[], suggestions: string[], suggestion: string, reason: string, dead: entry|null }
  */
-export function analyze(history, form) {
+export function analyze(history, form, prior = []) {
   const pulls = history.filter((e) => e.kind === 'pull').sort((a, b) => a.at - b.at);
   const dead = history.find((e) => e.kind === 'death') || null;
   const warnings = [];
@@ -75,7 +78,8 @@ export function analyze(history, form) {
 
   let prevHR = -1;
   let prevName = '';
-  for (const e of pulls) {
+  const steps = [...prior.filter((p) => p && p.treatment), ...pulls].sort((a, b) => (a.at || 0) - (b.at || 0));
+  for (const e of steps) {
     const i = hrOf(e);
     if (i >= prevHR && i >= 0) { prevHR = i; prevName = drugName(e.treatment); }
   }
@@ -89,10 +93,10 @@ export function analyze(history, form) {
   } else if (t !== null && Number.isFinite(t)) {
     if (t < TEMP_THRESHOLD) {
       suggestions = [CNT];
-      reason = `Under ${TEMP_THRESHOLD}°F`;
+      reason = `Under ${T}°F`;
     } else if (prevHR < last) {
       suggestions = [...HR_STEPS[prevHR + 1]];
-      reason = prevHR >= 0 ? `Had ${prevName} before` : `${TEMP_THRESHOLD}°F or higher, first treatment`;
+      reason = prevHR >= 0 ? `Had ${prevName} before` : `${T}°F or higher, first treatment`;
     } else {
       reason = `Already had ${prevName}. Check with Christian.`;
     }
@@ -101,10 +105,10 @@ export function analyze(history, form) {
   const i = hrIndex(form.treatment);
   if (t !== null && Number.isFinite(t)) {
     if (i >= 0 && t < TEMP_THRESHOLD) {
-      warnings.push(`${t}°F is under ${TEMP_THRESHOLD}°F. Protocol says Check No Treatment.`);
+      warnings.push(`${t}°F is under ${T}°F. Protocol says Check No Treatment.`);
     }
     if (form.treatment === CNT && t >= TEMP_THRESHOLD) {
-      warnings.push(`${t}°F is ${TEMP_THRESHOLD}°F or higher. Protocol says treat.`);
+      warnings.push(`${t}°F is ${T}°F or higher. Protocol says treat.`);
     }
   }
   if (i >= 0 && prevHR >= i) {

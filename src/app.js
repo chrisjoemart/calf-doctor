@@ -15,7 +15,7 @@ import {
   gainReport, feedReport, calfCSV, feedCSV, ledgerCSV, parseCSV, guessColumns, readWeights,
 } from './herd.js';
 
-const VERSION = '0.6.3';
+const VERSION = '0.6.4';
 const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
 const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
 
@@ -681,7 +681,10 @@ function currentAnalysis() {
   const key = currentKey();
   const hist = key ? historyFor(key, state.editingId) : [];
   const t = f.noTemp ? null : normalizeTemp(f.temp);
-  return { hist, a: analyze(hist, { kind: formKind(f), temp: Number.isFinite(t) ? t : null, treatment: f.treatment, diagnosis: f.diagnosis }) };
+  // Treatments at the chute (processing or mass treat) count as protocol steps.
+  const calf = key ? state.calves.get(key) : null;
+  const prior = calf ? calf.massTreatments.map((m) => normalizeEntry(m)) : [];
+  return { hist, a: analyze(hist, { kind: formKind(f), temp: Number.isFinite(t) ? t : null, treatment: f.treatment, diagnosis: f.diagnosis }, prior) };
 }
 
 function updateTagPanel() {
@@ -706,14 +709,14 @@ function updateTagPanel() {
   } else {
     kids.push(h('div', { class: 'muted small new-calf' }, 'First doctoring entry for this tag this season.'));
   }
-  // What happened at processing travels with the calf. A pull after a mass treatment
-  // still counts as the first treatment.
+  // What happened at processing travels with the calf. A chute treatment counts as a
+  // protocol step; the first pull is still the first pull in the cowboy stats.
   const calf = !f.noTag && state.calves.get(key);
   if (calf && (calf.processedAt || calf.massTreatments.length)) {
     const m = calf.massTreatments[0];
     kids.push(h('div', { class: 'proc-note' },
       calf.processedAt ? `Processed ${fmtDay(calf.processedAt)}${calf.arrivalWeight ? ' · ' + calf.arrivalWeight + ' lb' : ''}` : '',
-      m ? h('div', null, h('strong', null, `${massLabel(m)}: ${m.treatment}`), ` on ${fmtDay(m.at)}. This pull counts as the first treatment.`) : null));
+      m ? h('div', null, h('strong', null, `${massLabel(m)}: ${m.treatment}`), ` on ${fmtDay(m.at)}. That counts in the protocol. In the stats, this is still the calf's first pull.`) : null));
   }
   if (a.suggestions.length && !a.suggestions.includes(f.treatment) && formKind(f) === 'pull') {
     for (const sug of a.suggestions) {
@@ -894,7 +897,7 @@ function applyUtterance(text, fromVoice) {
   const got = [
     p.noTag ? 'No tag' : p.tagNum ? (seasonColor() ? `${cap(seasonColor())} ${p.tagNum}` : `Tag ${p.tagNum}`) : '',
     p.temp !== null ? p.temp + '°' : p.noTemp && !p.isDeath ? 'No temp' : '',
-    p.treatment + (p.autoCNT ? ` (under ${TEMP_THRESHOLD}°)` : ''),
+    p.treatment + (p.autoCNT ? ` (under ${TEMP_THRESHOLD.toFixed(1)}°)` : ''),
     p.diagnosis, p.cause, p.herd ? 'Herd: ' + p.herd : '',
     p.location ? '📍 ' + p.location : p.samePlace ? '📍 same pasture' : '',
   ].filter(Boolean);

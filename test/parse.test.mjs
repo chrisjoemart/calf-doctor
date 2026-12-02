@@ -117,6 +117,24 @@ check('old names still count as their step', () => {
   const a = analyze([normalizeEntry({ kind: 'pull', treatment: 'HR3 Bio-Mycin', at: 1 })], { kind: 'pull', temp: 104.5, treatment: 'Draxxin', diagnosis: '' });
   assert.ok(a.warnings.some((w) => w.includes('already had Bio-Mycin')), a.warnings.join(' | '));
 });
+check('Draxxin at processing counts as step 1 (tag 44 case)', () => {
+  const a = analyze([], { kind: 'pull', temp: 104.5, treatment: 'Baytril', diagnosis: '' }, [{ kind: 'process', treatment: 'Draxxin', at: 1 }]);
+  assert.ok(!a.warnings.some((w) => /No Draxxin recorded/.test(w)), a.warnings.join(' | '));
+  assert.deepEqual(a.suggestions, ['Baytril']);
+});
+check('without chute treatment, Baytril first still warns', () => {
+  const a = analyze([], { kind: 'pull', temp: 104.5, treatment: 'Baytril', diagnosis: '' });
+  assert.ok(a.warnings.some((w) => /No Draxxin recorded/.test(w)));
+});
+check('cutoff is 104.0: 103.8 suggests Check No Treatment', () => {
+  const a = analyze([], { kind: 'pull', temp: 103.8, treatment: 'Draxxin', diagnosis: '' });
+  assert.deepEqual(a.suggestions, ['Check No Treatment']);
+  assert.ok(a.warnings.some((w) => w.includes('under 104.0')), a.warnings.join(' | '));
+});
+check('cutoff is 104.0: 104.0 is treated', () => {
+  const a = analyze([], { kind: 'pull', temp: 104.0, treatment: '', diagnosis: '' });
+  assert.deepEqual(a.suggestions, ['Draxxin']);
+});
 check('old names shown under new ones', () => {
   assert.equal(normalizeEntry({ treatment: 'LR1 Bio-Mycin' }).treatment, 'Bio-Mycin');
   assert.equal(normalizeEntry({ treatment: 'HR1 Draxxin' }).treatment, 'Draxxin');

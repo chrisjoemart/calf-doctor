@@ -28,7 +28,7 @@ export const DOSED_TREATMENTS = TREATMENTS.filter((t) => t !== CNT && t !== 'Oth
 export const CAUSES = ['Wolf', 'Bear', 'Sickness', 'Unknown', 'Other'];
 export const PREDATOR_CAUSES = ['Wolf', 'Bear'];
 
-export const TEMP_THRESHOLD = 103.5; // °F — below this, no medication (Oct 28 call)
+export const TEMP_THRESHOLD = 104.0; // °F — below this, no medication (was 103.5; changed on the Dec 1 call)
 export const MOVED_WARN_MILES = 0.25; // warn if the phone moved this far but the pasture didn't change
 
 export const DEFAULT_COLORS = ['blue', 'green', 'yellow', 'red', 'orange', 'white', 'pink', 'purple'];
