@@ -12,7 +12,7 @@ const page = ({ head = '', body }) => `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#14532d">
+<meta name="theme-color" content="#f5f5f2">
 <title>Calf Doctor</title>
 ${head}
 </head>
@@ -47,7 +47,7 @@ writeFileSync('docs/index.html', page({
 <link rel="stylesheet" href="app.css?v=${hash}">`,
   body: `<script type="module" src="app.js?v=${hash}"></script>`,
 }));
-const shell = ['./', 'index.html', `app.js?v=${hash}`, `app.css?v=${hash}`, 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
+const shell = ['./', 'index.html', `app.js?v=${hash}`, `app.css?v=${hash}`, 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'inter.woff2'];
 writeFileSync('docs/sw.js', readFileSync('src/sw.js', 'utf8')
   .replace('__VERSION__', hash)
   .replace('__SHELL__', JSON.stringify(shell)));
@@ -59,7 +59,7 @@ const demo = await build({
   write: false, legalComments: 'none',
 });
 writeFileSync('dist/demo.html', page({
-  head: `<style>${css}</style>`,
+  head: `<style>${css.replace('url(inter.woff2)', `url(data:font/woff2;base64,${readFileSync('public/inter.woff2').toString('base64')})`)}</style>`,
   body: `<script>${demo.outputFiles[0].text.replace(/<\/script/gi, '<\\/script')}</script>`,
 }));
 

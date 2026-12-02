@@ -6,6 +6,7 @@ import {
   h, uid, cap, fmtWhen, fmtDay, fmtTime, startOfDay, dayKey, pct, lsGet, lsSet, tagKey, tagLabel, normalizeTemp,
   noTagKey, milesBetween, isIOS, isStandalone, cleanTagNum,
 } from './util.js';
+import { icon } from './icons.js';
 import { parseUtterance, listen, speechSupported, isYes, isNo } from './voice.js';
 import { analyze, normalizeEntry, doseFrom, drugName, defaultTreatmentFor } from './protocol.js';
 import { buildIndex, computeReport, rangeFor, toCSV } from './reports.js';
@@ -16,7 +17,7 @@ import {
   WEIGHT_BAND, isOutlier, median, lotSummary, nextTagAfter, feedDays, movingAvg, feedFlags,
 } from './herd.js';
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
 const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
 // Ask "still in this pasture?" on the first Doctor save after this long (Dec 1 call: cowboys
@@ -272,6 +273,8 @@ function setLocation(l) {
 }
 
 // ---------- shell ----------
+const TABS = [['doctor', 'Doctor'], ['chute', 'Chute'], ['pastures', 'Pastures'], ['lookup', 'Lookup'], ['reports', 'Reports'], ['more', 'More']];
+
 function syncBadge() {
   if (store.mode === 'demo') return h('span', { class: 'badge demo' }, 'Demo');
   const pending = state.allEntries.filter((e) => e._pending).length + state.mediaWaiting;
@@ -292,12 +295,12 @@ function render() {
 
   const main = h('main', { id: 'main' });
   const nav = h('nav', { class: 'tabs' },
-    [['doctor', '💉', 'Doctor'], ['chute', '🐂', 'Chute'], ['pastures', '🌾', 'Pastures'], ['lookup', '🔎', 'Lookup'], ['reports', '📊', 'Reports'], ['more', '☰', 'More']].map(([v, icon, label]) =>
+    TABS.map(([v, label]) =>
       h('button', { class: 'tab' + (state.view === v ? ' on' : ''), onclick: () => { state.view = v; stopVoice(); render(); window.scrollTo(0, 0); } },
-        h('span', { class: 'tab-icon' }, icon), h('span', null, label))));
+        h('span', { class: 'tab-icon' }, icon(v, 22)), h('span', null, label))));
   document.body.classList.toggle('practice', !!state.practice);
   const header = h('header', { class: 'top' },
-    h('div', { class: 'brand' }, state.practice ? '⚠ PRACTICE' : 'Calf Doctor'),
+    h('div', { class: 'brand' }, state.practice ? '⚠ PRACTICE' : [h('span', { class: 'brand-dot' }), (TABS.find(([v]) => v === state.view) || [, 'Calf Doctor'])[1]]),
     syncBadge());
   root.replaceChildren(...[header, store.mode === 'demo' ? h('div', { class: 'demo-bar' }, `Demo: data stays on this device. Signed in as ${nameOf(myEmail())}.`) : null, practiceBar(), main, nav].filter(Boolean));
   if (state.error) main.append(h('div', { class: 'warn' }, state.error));
@@ -520,7 +523,7 @@ function renderDoctor(main) {
   main.append(h('section', { class: 'card voice' },
     browserVoice()
       ? h('button', { class: 'mic' + (state.listening ? ' live' : ''), id: 'mic', onclick: () => (state.listening ? stopVoice() : startVoice()) },
-        h('span', { class: 'mic-icon' }, state.listening ? '■' : '🎤'),
+        h('span', { class: 'mic-icon' }, icon(state.listening ? 'stop' : 'mic', 30)),
         h('span', null, state.listening ? 'Listening… tap to stop' : 'Tap and say it'))
       : h('p', { class: 'small voice-help' }, 'To talk: tap the box below, tap the ', h('strong', null, '🎤'), ' on your keyboard, say it, then tap ', h('strong', null, 'Fill'), '.'),
     heard,
@@ -2370,7 +2373,7 @@ function drawLookup(el) {
 
 // ---------- pastures: feed and head counts ----------
 function renderPastures(main) {
-  main.append(seg([['feed', '🌾 Feed'], ['counts', '🔢 Head counts']], state.pastureView, (k) => { state.pastureView = k; render(); }));
+  main.append(seg([['feed', 'Feed'], ['counts', 'Head counts']], state.pastureView, (k) => { state.pastureView = k; render(); }));
   if (!pastures().length) {
     main.append(h('section', { class: 'card' }, h('p', null, 'No pastures set up yet.'),
       h('p', { class: 'muted small' }, isAdmin() ? 'Add them under More → Settings → Pastures.' : 'Ask Christian to add them.')));
