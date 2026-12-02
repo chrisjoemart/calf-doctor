@@ -3,21 +3,25 @@ import {
   RENAMED, ORIGINS, IMPLANT_PRODUCTS, MASS_TEMP, MASS_SWITCH_SHARE, OUT_PASTURE, WEIGH_STAGES,
 } from './constants.js';
 import {
-  h, uid, cap, fmtWhen, fmtDay, startOfDay, dayKey, pct, lsGet, lsSet, tagKey, tagLabel, normalizeTemp,
+  h, uid, cap, fmtWhen, fmtDay, fmtTime, startOfDay, dayKey, pct, lsGet, lsSet, tagKey, tagLabel, normalizeTemp,
   noTagKey, milesBetween, isIOS, isStandalone, cleanTagNum,
 } from './util.js';
 import { parseUtterance, listen, speechSupported, isYes, isNo } from './voice.js';
-import { analyze, normalizeEntry, doseFrom, drugName } from './protocol.js';
+import { analyze, normalizeEntry, doseFrom, drugName, defaultTreatmentFor } from './protocol.js';
 import { buildIndex, computeReport, rangeFor, toCSV } from './reports.js';
 import { prepareFiles, createUploader } from './media.js';
 import {
   DOCTOR_KINDS, parseTagList, summarizeAll, pastureCounts, headMismatch, lbsPerHead, calvesInPasture,
   gainReport, feedReport, calfCSV, feedCSV, ledgerCSV, parseCSV, guessColumns, readWeights,
+  WEIGHT_BAND, isOutlier, median, lotSummary, nextTagAfter, feedDays, movingAvg, feedFlags,
 } from './herd.js';
 
-const VERSION = '0.6.4';
+const VERSION = '0.7.0';
 const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
 const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
+// Ask "still in this pasture?" on the first Doctor save after this long (Dec 1 call: cowboys
+// were saving pulls under a pasture left over from earlier).
+const PASTURE_RECHECK_MS = 30 * 60000;
 
 let store;
 const state = {
@@ -51,6 +55,10 @@ const state = {
   calves: new Map(), // tagKey -> calf summary (herd.js)
   chute: lsGet('cd-chute', null),
   pastureView: 'feed',
+  pastureOkAt: 0, // last time the Doctor pasture was picked or confirmed
+  reportFrom: '', reportTo: '', // "Pick dates" range on Reports (yyyy-mm-dd)
+  feedPasture: '', // Reports feed chart: '' = all pastures
+  feedMetric: 'perHead',
 };
 
 // Practice mode: entries are saved with practice: true and live in their own world.
@@ -61,7 +69,7 @@ function applyMode() {
   state.all = state.allEntries.filter((e) => !!e.practice === !!state.practice);
   state.entries = state.all.filter((e) => DOCTOR_KINDS.includes(e.kind || 'pull'));
   state.byTag = buildIndex(state.entries);
-  state.calves = summarizeAll(state.all);
+  state.calves = summarizeAll(state.all, { band: weightBand() });
 }
 function setPractice(on) {
   state.practice = !!on;
@@ -128,6 +136,16 @@ const colorSwatch = (c) => h('span', { class: 'swatch', style: { background: COL
 const pastures = () => (Array.isArray(state.settings.locations) ? state.settings.locations : []);
 const herds = () => (Array.isArray(state.settings.herds) ? state.settings.herds : []);
 const doseFor = (t) => doseFrom(state.settings.dosages, t);
+// Numbers an admin sets under More → Protocol. The doctoring cutoff and the chute's mass-treat
+// cutoff are separate settings (Dec 1 call): both 104.0 for now, but they could differ.
+const settingNum = (k, def, lo, hi) => {
+  const n = Number(state.settings[k]);
+  return state.settings[k] !== undefined && state.settings[k] !== '' && Number.isFinite(n) && n >= lo && n <= hi ? n : def;
+};
+const tempCutoff = () => settingNum('tempCutoff', TEMP_THRESHOLD, 100, 108);
+const massTemp = () => settingNum('massTemp', MASS_TEMP, 100, 108);
+// Chute weights outside this share of the lot's typical weight are left out of averages.
+const weightBand = () => ({ lo: settingNum('weightLoPct', WEIGHT_BAND.lo * 100, 5, 95) / 100, hi: settingNum('weightHiPct', WEIGHT_BAND.hi * 100, 105, 500) / 100 });
 // iPhone home-screen apps can't use the browser's voice recognition; the keyboard mic still works.
 const browserVoice = () => speechSupported() && !(isIOS() && isStandalone());
 
@@ -145,7 +163,7 @@ function defaultPulledBy() {
 function blankForm(keepColor) {
   return {
     tagNum: '', noTag: false, noTemp: false, diagnosis: '', temp: '', treatment: '', cause: '', notes: '', herd: '',
-    pulledBy: defaultPulledBy(), files: [], media: [],
+    pulledBy: defaultPulledBy(), files: [], media: [], heifer: false,
   };
 }
 
@@ -220,7 +238,7 @@ function modal(title, body, actions = [], cancelLabel = 'Cancel') {
       body,
       h('div', { class: 'modal-actions' },
         actions.map((a) => h('button', { class: 'btn ' + (a.kind || ''), onclick: () => { if (a.fn() !== false) close(); } }, a.label)),
-        h('button', { class: 'btn ghost', onclick: close }, cancelLabel))));
+        cancelLabel === null ? null : h('button', { class: 'btn ghost', onclick: close }, cancelLabel))));
   document.body.append(wrap);
   return close;
 }
@@ -237,7 +255,8 @@ function pickLocation(then, opts = {}) {
   const body = h('div', null,
     opts.warning ? h('div', { class: 'warn', style: { marginTop: 0, marginBottom: '10px' } }, opts.warning) : null,
     h('p', { class: 'muted' }, opts.onPick ? 'Changes the pasture on this entry only.' : 'Every entry gets this pasture until you change it. You can also say the pasture name into the mic.'),
-    current && opts.offerSame ? h('button', { class: 'btn big primary', style: { marginBottom: '12px' }, onclick: () => choose(current) }, `✓ Still ${current}`) : null,
+    current && opts.offerSame ? h('button', { class: 'btn big primary', style: { marginBottom: '12px' }, onclick: () => choose(current) }, `✓ Yes, ${current}`) : null,
+    current && opts.offerSame ? h('p', { class: 'muted small' }, 'Somewhere else? Pick it:') : null,
     h('div', { class: 'chips' },
       locs.filter((l) => !(opts.offerSame && l === current)).map((l) => h('button', { class: 'chip' + (l === current ? ' on' : ''), onclick: () => choose(l) }, l))),
     locs.length ? null : h('p', { class: 'muted' }, 'No pastures set up yet. An admin can add them under More → Settings.'),
@@ -247,6 +266,7 @@ function pickLocation(then, opts = {}) {
 
 function setLocation(l) {
   state.location = l;
+  state.pastureOkAt = Date.now();
   lsSet('cd-location', l);
   render();
 }
@@ -478,7 +498,7 @@ function renderDoctor(main) {
       const ls = state.lastSaved;
       main.append(h('div', { class: 'saved-bar' },
         h('span', null, state.practice ? '✓ Saved as PRACTICE ' : '✓ Saved ', h('strong', null, ls.summary)),
-        h('button', { class: 'link', onclick: () => { const e = state.entries.find((x) => x.id === ls.id); if (e) startEdit(e); } }, 'Edit')));
+        ls.id ? h('button', { class: 'link', onclick: () => { const e = state.entries.find((x) => x.id === ls.id); if (e) startEdit(e); } }, 'Edit') : null));
     }
   }
 
@@ -524,7 +544,14 @@ function renderDoctor(main) {
   main.append(h('section', { class: 'card' },
     h('label', { class: 'lbl' }, 'Diagnosis'),
     h('div', { class: 'chips' }, DIAGNOSES.map((d) =>
-      h('button', { class: 'chip' + (f.diagnosis === d ? ' on' : '') + (d === 'Death' ? ' danger' : ''), onclick: () => { f.diagnosis = f.diagnosis === d ? '' : d; render(); } }, d)))));
+      h('button', { class: 'chip' + (f.diagnosis === d ? ' on' : '') + (d === 'Death' ? ' danger' : ''), onclick: () => { f.diagnosis = f.diagnosis === d ? '' : d; render(); } }, d))),
+    // A heifer found later: her own record, so it can go with any doctoring or on its own.
+    kind === 'pull' && !editing && !f.noTag ? h('div', { class: 'heifer-box' },
+      h('button', { class: 'chip heifer' + (f.heifer ? ' on' : ''), id: 'heiferChip', onclick: () => { f.heifer = !f.heifer; render(); } },
+        f.heifer ? '✓ Heifer marked (clip in)' : '♀ Heifer marked'),
+      h('span', { class: 'muted small' }, f.heifer
+        ? ' Saved on its own record, so it doesn\'t count as a pull. Doctoring her too? Fill in the rest. Just marking her? Leave the rest blank and save.'
+        : ' Found a heifer? Tap after the heifer clip is in.')) : null));
 
   if (kind === 'death') {
     renderDeathFields(main, f, editing);
@@ -536,7 +563,8 @@ function renderDoctor(main) {
     };
     const temp = h('input', { class: 'input temp', id: 'temp', inputmode: 'decimal', autocomplete: 'off', placeholder: 'e.g. 4.2 = 104.2', value: f.temp,
       oninput: () => { f.temp = temp.value; showPreview(); updateTagPanel(); },
-      onblur: () => { const t = normalizeTemp(temp.value); if (Number.isFinite(t)) { temp.value = String(t); f.temp = temp.value; showPreview(); updateTagPanel(); } } });
+      // Only redraw when "4.2" became "104.2": redrawing on every blur swallowed a tap on a suggestion.
+      onblur: () => { const t = normalizeTemp(temp.value); if (Number.isFinite(t) && String(t) !== temp.value) { temp.value = String(t); f.temp = temp.value; showPreview(); updateTagPanel(); } } });
     main.append(h('section', { class: 'card' },
       h('div', { class: 'lbl-row' }, h('label', { class: 'lbl' }, 'Temperature °F'),
         h('button', { class: 'chip notemp' + (f.noTemp ? ' on' : ''), id: 'noTemp', onclick: () => { f.noTemp = !f.noTemp; if (f.noTemp) f.temp = ''; render(); } }, f.noTemp ? '✓ No temp' : 'No temp')),
@@ -563,10 +591,11 @@ function renderDoctor(main) {
     kind === 'death' ? null : [h('label', { class: 'lbl' }, 'Notes'), notes]));
 
   main.append(h('div', { id: 'formError' }));
-  const where = editing ? '' : state.location ? `at ${state.location}` : 'pick a pasture';
+  // The pasture is part of the button so nobody saves a pull under the wrong one.
+  const where = editing ? '' : state.location ? `📍 ${state.location}` : '📍 pick a pasture';
   main.append(h('div', { class: 'save-row' },
-    h('button', { class: 'btn save' + (state.practice && !editing ? ' practice' : ''), onclick: () => save() },
-      h('span', null, editing ? 'Save changes' : state.practice ? 'Save practice' : 'Save'), where ? h('span', { class: 'save-sub' }, where) : null),
+    h('button', { class: 'btn save' + (state.practice && !editing ? ' practice' : ''), id: 'saveBtn', onclick: () => save() },
+      h('span', null, editing ? 'Save changes' : state.practice ? 'Save practice in' : 'Save in'), where ? h('span', { class: 'save-where' }, where) : null),
     editing && canEdit(editing) ? h('button', { class: 'btn danger', onclick: () => deleteEntry(editing) }, 'Delete') : null,
     !editing ? h('button', { class: 'btn ghost', onclick: () => { state.form = blankForm(); state.confirmMode = false; render(); } }, 'Clear') : null));
 
@@ -684,7 +713,7 @@ function currentAnalysis() {
   // Treatments at the chute (processing or mass treat) count as protocol steps.
   const calf = key ? state.calves.get(key) : null;
   const prior = calf ? calf.massTreatments.map((m) => normalizeEntry(m)) : [];
-  return { hist, a: analyze(hist, { kind: formKind(f), temp: Number.isFinite(t) ? t : null, treatment: f.treatment, diagnosis: f.diagnosis }, prior) };
+  return { hist, a: analyze(hist, { kind: formKind(f), temp: Number.isFinite(t) ? t : null, treatment: f.treatment, diagnosis: f.diagnosis }, prior, { cutoff: tempCutoff() }) };
 }
 
 function updateTagPanel() {
@@ -718,6 +747,17 @@ function updateTagPanel() {
       calf.processedAt ? `Processed ${fmtDay(calf.processedAt)}${calf.arrivalWeight ? ' · ' + calf.arrivalWeight + ' lb' : ''}` : '',
       m ? h('div', null, h('strong', null, `${massLabel(m)}: ${m.treatment}`), ` on ${fmtDay(m.at)}. That counts in the protocol. In the stats, this is still the calf's first pull.`) : null));
   }
+  // Marked bull or a heifer: say so as soon as the tag is typed (Dec 1 call).
+  if (calf && calf.bull === 'marked' && calf.status === 'alive') {
+    kids.push(h('div', { class: 'alert-bull' },
+      h('strong', null, `🐂 Bull, marked ${calf.bullMarkedAt ? fmtDay(calf.bullMarkedAt) : ''}, not cut yet.`),
+      formKind(f) === 'pull' && f.diagnosis !== 'Bull Castrated'
+        ? h('button', { class: 'btn small', onclick: () => { f.diagnosis = 'Bull Castrated'; f.treatment = defaultTreatmentFor('Bull Castrated'); render(); } }, 'Castrating him now')
+        : null));
+  }
+  if (calf && calf.heifer) {
+    kids.push(h('div', { class: 'alert-heifer' }, `♀ Heifer${calf.heiferAtChute ? ', found at processing' : calf.heiferAt ? `, clipped ${fmtDay(calf.heiferAt)}` : ''}.`));
+  }
   if (a.suggestions.length && !a.suggestions.includes(f.treatment) && formKind(f) === 'pull') {
     for (const sug of a.suggestions) {
       const d = doseFor(sug);
@@ -748,9 +788,15 @@ function validate(f) {
   return errs;
 }
 
+// A heifer mark on its own (no doctoring filled in).
+function heiferOnly(f) {
+  return f.heifer && !state.editingId && !f.noTag && formKind(f) === 'pull' && !f.diagnosis && !f.treatment && !String(f.temp || '').trim() && !f.noTemp;
+}
+
 function save(opts = {}) {
   const f = state.form;
-  const errs = validate(f);
+  const markOnly = heiferOnly(f);
+  const errs = markOnly ? (f.tagNum ? [] : ['Enter the tag number.']) : validate(f);
   const box = document.getElementById('formError');
   if (errs.length) {
     if (box) box.replaceChildren(h('div', { class: 'error' }, errs.map((e) => h('div', null, e))));
@@ -771,6 +817,25 @@ function save(opts = {}) {
       warning: `You've moved about ${moved.toFixed(1)} mi since your last entry in ${state.location}.`,
     });
     return false;
+  }
+  // First save in a while: make them confirm the pasture (Dec 1 call).
+  if (!editing && !opts.pastureChecked && Date.now() - state.pastureOkAt > PASTURE_RECHECK_MS) {
+    stopVoice();
+    pickLocation(() => save({ pastureChecked: true }), {
+      title: `Still in ${state.location}?`, offerSame: true,
+      warning: `This will be saved in ${state.location}. Check it's the pasture you pulled from.`,
+    });
+    return false;
+  }
+  if (markOnly) {
+    const m = heiferMark(f);
+    state.pastureOkAt = Date.now();
+    state.lastSaved = { id: null, summary: `${seasonTag(m.tagNum)} · Heifer marked`, at: Date.now() };
+    state.form = blankForm();
+    state.confirmMode = false;
+    render();
+    window.scrollTo(0, 0);
+    return true;
   }
   const { a } = currentAnalysis();
   const kind = formKind(f);
@@ -821,7 +886,9 @@ function save(opts = {}) {
     await store.saveEntry(entry);
   };
   finish().catch((err) => toast('Couldn\'t save: ' + (err.code || err.message)));
-  const summary = `${tagLabel(entry, season())} · ${kind === 'death' ? 'Death (' + entry.cause + ')' : entry.treatment}${files.length ? ' · 📷 ' + files.length : ''}`;
+  const marked = !editing && kind === 'pull' && f.heifer && !f.noTag ? heiferMark(f) : null;
+  state.pastureOkAt = Date.now();
+  const summary = `${tagLabel(entry, season())} · ${kind === 'death' ? 'Death (' + entry.cause + ')' : entry.treatment}${marked ? ' · heifer marked' : ''}${files.length ? ' · 📷 ' + files.length : ''}`;
   state.lastSaved = { id, summary: summary + (!state.online && store.mode !== 'demo' ? ' (will sync)' : ''), at: Date.now() };
   state.editingId = null;
   state.confirmMode = false;
@@ -830,6 +897,12 @@ function save(opts = {}) {
   render();
   window.scrollTo(0, 0);
   return true;
+}
+
+function heiferMark(f) {
+  const m = calfEntry('mark', f.tagNum, { mark: 'heifer', pulledBy: f.pulledBy, location: state.location || '' });
+  put(m);
+  return m;
 }
 
 function startEdit(e) {
@@ -872,6 +945,7 @@ function voiceCtx() {
     extraTreatmentAliases: Object.fromEntries(Object.entries(state.settings.extraAliases || {}).map(([k, v]) => [k, drugName(v)])),
     locations: pastures(),
     herds: herds(),
+    cutoff: tempCutoff(),
   };
 }
 
@@ -897,7 +971,7 @@ function applyUtterance(text, fromVoice) {
   const got = [
     p.noTag ? 'No tag' : p.tagNum ? (seasonColor() ? `${cap(seasonColor())} ${p.tagNum}` : `Tag ${p.tagNum}`) : '',
     p.temp !== null ? p.temp + '°' : p.noTemp && !p.isDeath ? 'No temp' : '',
-    p.treatment + (p.autoCNT ? ` (under ${TEMP_THRESHOLD.toFixed(1)}°)` : ''),
+    p.treatment + (p.autoCNT ? ` (under ${tempCutoff().toFixed(1)}°)` : ''),
     p.diagnosis, p.cause, p.herd ? 'Herd: ' + p.herd : '',
     p.location ? '📍 ' + p.location : p.samePlace ? '📍 same pasture' : '',
   ].filter(Boolean);
@@ -960,11 +1034,30 @@ function stopVoice() {
 }
 
 // ---------- reports ----------
+// The Reports date range: Today, Yesterday, Last 7 days, Season, or picked dates.
+function currentRange() {
+  if (state.reportRange === 'custom') {
+    const from = state.reportFrom ? startOfDay(new Date(state.reportFrom + 'T12:00').getTime()) : 0;
+    const to = state.reportTo ? startOfDay(new Date(state.reportTo + 'T12:00').getTime() + 86400000) : Infinity;
+    return { from, to };
+  }
+  return rangeFor(state.reportRange);
+}
+
 function renderReports(main) {
   const r = state.reportRange;
-  main.append(h('div', { class: 'seg' }, [['today', 'Today'], ['7', 'Last 7 days'], ['season', 'Season']].map(([k, l]) =>
-    h('button', { class: 'seg-btn' + (r === k ? ' on' : ''), onclick: () => { state.reportRange = k; render(); } }, l))));
-  const rep = computeReport(state.entries, rangeFor(r));
+  main.append(h('div', { class: 'seg five' }, [['today', 'Today'], ['yesterday', 'Yesterday'], ['7', '7 days'], ['season', 'Season'], ['custom', 'Dates']].map(([k, l]) =>
+    h('button', { class: 'seg-btn' + (r === k ? ' on' : ''), onclick: () => {
+      state.reportRange = k;
+      if (k === 'custom' && !state.reportFrom) { state.reportFrom = dayKey(Date.now() - 6 * 86400000); state.reportTo = dayKey(Date.now()); }
+      render();
+    } }, l))));
+  if (r === 'custom') {
+    const fromIn = h('input', { class: 'input', type: 'date', value: state.reportFrom, onchange: () => { state.reportFrom = fromIn.value; render(); } });
+    const toIn = h('input', { class: 'input', type: 'date', value: state.reportTo, onchange: () => { state.reportTo = toIn.value; render(); } });
+    main.append(h('div', { class: 'date-range' }, h('label', null, 'From', fromIn), h('label', null, 'To', toIn)));
+  }
+  const rep = computeReport(state.entries, currentRange());
   const T = rep.totals;
   main.append(h('div', { class: 'tiles' },
     tile('Pulls', T.pulls),
@@ -1010,6 +1103,9 @@ function renderReports(main) {
       h('div', { class: 'bar-n' }, d.n || ''),
       h('div', { class: 'bar', style: { height: `${(d.n / max) * 100}%` } }),
       h('div', { class: 'bar-l' }, new Date(d.ms).getDate()))))));
+
+  // Feed right after doctoring, so it's all in one place (Dec 1 call).
+  renderFeedReport(main);
 
   main.append(h('section', { class: 'card two-col' },
     breakdown('Diagnoses', rep.byDiagnosis),
@@ -1084,6 +1180,7 @@ function renderMore(main) {
       : h('button', { class: 'btn', onclick: turnOnPractice }, 'Turn on practice mode')));
 
   main.append(h('section', { class: 'card' }, doseChart(true)));
+  main.append(renderProtocol());
 
   if (store.mode !== 'demo') {
     main.append(h('section', { class: 'card' },
@@ -1104,6 +1201,49 @@ function renderMore(main) {
     h('button', { class: 'btn', onclick: () => download(feedCSV(state.all, nameOf), 'feed') }, 'Download feed log (CSV)'),
     store.mode === 'demo' ? h('button', { class: 'btn ghost', onclick: () => store.resetDemo() }, 'Reset demo data') : null,
     h('p', { class: 'muted small' }, `Season ${season()} · ${state.entries.length} ${state.practice ? 'practice ' : ''}doctoring entries · ${state.calves.size} calves on record · app v${VERSION}`)));
+}
+
+// The protocol, written out. Admins can change the numbers (Dec 1 call).
+function renderProtocol() {
+  const cut = tempCutoff().toFixed(1);
+  const mt = massTemp().toFixed(1);
+  const band = weightBand();
+  const item = (...kids) => h('li', null, ...kids);
+  const card = h('section', { class: 'card protocol' },
+    h('label', { class: 'lbl' }, 'Protocol'),
+    h('ul', { class: 'protocol-list' },
+      item(h('strong', null, `Under ${cut}°F: `), 'no medication. Record Check No Treatment.'),
+      item(h('strong', null, `${cut}°F or higher: `), 'treat. Respiratory goes Draxxin → Baytril → NuFlor.'),
+      item('A Draxxin given at processing or in a mass treatment counts as the first step, so the next pull gets Baytril.'),
+      item('Bull Castrated → Castration – Bio-Mycin · Bloat → Tube · Brainer → Thiamine.'),
+      item(h('strong', null, 'Processing: '), `temp the first head. When 10 or more are temped and more than half are over ${mt}°F, the app offers to mass treat the rest.`),
+      item(h('strong', null, 'Lot weights: '), `a chute weight under ${Math.round(band.lo * 100)}% or over ${Math.round(band.hi * 100)}% of the lot's purchase average (or its middle weight) is treated as a scale mistake and left out of the lot average and gains.`)),
+    h('p', { class: 'muted small' }, 'The app only suggests. Cowboys can always save something else; it shows as a protocol override.'));
+  if (!isAdmin()) return card;
+  const num = (v, ph) => h('input', { class: 'input', inputmode: 'decimal', placeholder: ph, value: v });
+  const cutIn = num(cut, '104.0');
+  const massIn = num(mt, '104.0');
+  const loIn = num(String(Math.round(band.lo * 100)), '40');
+  const hiIn = num(String(Math.round(band.hi * 100)), '175');
+  card.append(
+    h('details', { class: 'protocol-edit' },
+      h('summary', null, 'Change the numbers (admins)'),
+      h('label', { class: 'lbl' }, 'Doctoring: treat at or above (°F)'), cutIn,
+      h('label', { class: 'lbl' }, 'Processing: mass treat when more than half are over (°F)'), massIn,
+      h('p', { class: 'muted small' }, 'Two separate numbers. Right now both are 104.0.'),
+      h('label', { class: 'lbl' }, 'Leave a chute weight out of lot averages when it is under … % or over … % of the lot'),
+      h('div', { class: 'row' }, loIn, hiIn),
+      h('button', { class: 'btn primary', onclick: () => {
+        const c = normalizeTemp(cutIn.value);
+        const m = normalizeTemp(massIn.value);
+        const lo = Number(loIn.value);
+        const hi = Number(hiIn.value);
+        if (!Number.isFinite(c) || c < 100 || c > 108 || !Number.isFinite(m) || m < 100 || m > 108) return toast('Temps should be between 100 and 108°F');
+        if (!(lo >= 5 && lo <= 95 && hi >= 105 && hi <= 500)) return toast('Weights: under % between 5 and 95, over % between 105 and 500');
+        store.saveSettings({ tempCutoff: Math.round(c * 10) / 10, massTemp: Math.round(m * 10) / 10, weightLoPct: lo, weightHiPct: hi });
+        toast(`Saved: treat at ${c.toFixed(1)}°F, mass treat over ${m.toFixed(1)}°F`);
+      } }, 'Save protocol')));
+  return card;
 }
 
 function renderPracticeAdmin() {
@@ -1409,38 +1549,77 @@ function renderChute(main) {
 function setupProcess(main) {
   const c = chuteState();
   const s = c.process || (c.process = { purchaseDate: '', origin: '', originOther: '', invoice: '', pasture: '', drug: 'Draxxin', treatAll: false, startTag: '' });
+  if (!s.sex) s.sex = 'steer';
+  if (s.purchaseAvg === undefined) s.purchaseAvg = '';
+  // Suggest the next tag: one past the last lot (Dec 1 call). They can still type another.
+  const sug = nextTagAfter(state.all);
+  if (!s.startTag && sug) { s.startTag = String(sug.next); saveChute(); }
+  const pavg = h('input', { class: 'input', inputmode: 'numeric', placeholder: 'e.g. 410 (optional)', value: s.purchaseAvg,
+    oninput: () => { pavg.value = pavg.value.replace(/[^\d.]/g, ''); s.purchaseAvg = pavg.value; saveChute(); } });
+  const tagNote = h('div', { id: 'startTagNote' });
+  const drawTagNote = () => {
+    if (!sug) return tagNote.replaceChildren();
+    const off = s.startTag && Number(s.startTag) !== sug.next;
+    tagNote.replaceChildren(h('p', { class: off ? 'warn' : 'muted small' }, off
+      ? `⚠ Last lot (${originLabel(sug.lot) || 'origin not set'}, ${fmtDay(sug.lot.at)}) ended at ${sug.last}, so the next tag should be ${sug.next}. Right pack of tags?`
+      : `Last lot (${originLabel(sug.lot) || 'origin not set'}, ${fmtDay(sug.lot.at)}) ended at ${sug.last}.`));
+  };
   const date = h('input', { class: 'input', type: 'date', id: 'purchaseDate', value: s.purchaseDate, onchange: () => { s.purchaseDate = date.value; saveChute(); } });
   const other = h('input', { class: 'input', placeholder: 'Where from?', value: s.originOther, oninput: () => { s.originOther = other.value; saveChute(); } });
   const inv = h('input', { class: 'input', placeholder: 'Invoice # (optional)', value: s.invoice, oninput: () => { s.invoice = inv.value; saveChute(); } });
   const start = h('input', { class: 'input tagnum', id: 'startTag', inputmode: 'numeric', autocomplete: 'off', placeholder: 'First tag #', value: s.startTag,
-    oninput: () => { start.value = start.value.replace(/\D/g, ''); s.startTag = start.value; saveChute(); } });
+    oninput: () => { start.value = start.value.replace(/\D/g, ''); s.startTag = start.value; saveChute(); drawTagNote(); } });
+  drawTagNote();
+  const missing = !s.purchaseDate || !s.origin;
   main.append(h('section', { class: 'card' },
+    h('label', { class: 'lbl' }, 'Processing'),
+    seg([['steer', 'Steers'], ['heifer', 'Heifers']], s.sex, (k) => { s.sex = k; saveChute(); render(); }),
+    h('p', { class: 'muted small' }, `Every calf counts as ${s.sex === 'heifer' ? 'a heifer' : 'a steer'} unless you tap otherwise at the chute.`),
     h('label', { class: 'lbl' }, 'Purchase date (from the invoice)'), date,
-    h('p', { class: 'muted small' }, 'Leave it blank if you don\'t have it. An admin can fill it in later for the whole group.'),
+    h('p', { class: missing ? 'warn-text small' : 'muted small' }, 'Please fill in the purchase date and where they came from. Kale and Christian need them for every lot.'),
     h('label', { class: 'lbl' }, 'Bought from'),
     h('div', { class: 'chips' }, origins().map((o) =>
       h('button', { class: 'chip' + (s.origin === o ? ' on' : ''), onclick: () => { s.origin = s.origin === o ? '' : o; saveChute(); render(); } }, o))),
     s.origin === 'Other' ? other : null,
     h('label', { class: 'lbl' }, 'Invoice #'), inv,
+    h('label', { class: 'lbl' }, 'Average purchase weight (lb), from the invoice'), pavg,
     h('label', { class: 'lbl' }, 'Pasture they go to'), pastureSelect(s.pasture, (v) => { s.pasture = v; saveChute(); }, 'Not sure yet'),
     h('label', { class: 'lbl' }, 'Mass treatment drug'), drugChips(s.drug, (d) => { s.drug = d; saveChute(); render(); }),
     h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: s.treatAll || undefined, onchange: (e) => { s.treatAll = e.target.checked; saveChute(); } }),
       ' Treat every calf from the start'),
-    h('p', { class: 'muted small' }, `Leave this off to temp the first head. The app counts how many are over ${MASS_TEMP.toFixed(1)}°F and tells you when it's more than half.`),
-    h('label', { class: 'lbl' }, 'First tag #'), start,
+    h('p', { class: 'muted small' }, `Leave this off to temp the first head. The app counts how many are over ${massTemp().toFixed(1)}°F and tells you when it's more than half.`),
+    h('label', { class: 'lbl' }, 'First tag #'), start, tagNote,
     h('p', { class: 'muted small' }, 'Tags go up by one after each calf. You can always type a different number.'),
-    h('button', { class: 'btn save', onclick: startProcessing }, 'Start processing')));
+    h('button', { class: 'btn save', onclick: () => startProcessing() }, 'Start processing')));
   batchList(main);
 }
 
-function startProcessing() {
+function startProcessing(opts = {}) {
   const c = chuteState();
   const s = c.process;
   if (s.origin === 'Other' && !s.originOther.trim()) return toast('Type where they came from');
+  // Strongly suggested, not required (Dec 1 call): a new sale barn may not be on the list yet.
+  const sug = nextTagAfter(state.all);
+  const problems = [
+    !s.purchaseDate ? 'No purchase date.' : '',
+    !s.origin ? 'No "bought from".' : '',
+    sug && s.startTag && Number(s.startTag) !== sug.next ? `First tag ${s.startTag}, but the last lot ended at ${sug.last} (next would be ${sug.next}). Right pack of tags?` : '',
+  ].filter(Boolean);
+  if (problems.length && !opts.ok) {
+    modal('Before you start', h('div', null,
+      problems.map((p) => h('p', { class: 'warn' }, '⚠ ', p)),
+      !s.purchaseDate || !s.origin ? h('p', { class: 'small' }, 'Kale and Christian need the purchase date and where they came from for every lot. Missing it means fixing it later by hand.') : null), [
+      { label: 'Go back and fix it', kind: 'primary', fn: () => {} },
+      { label: 'Start anyway', fn: () => { setTimeout(() => startProcessing({ ok: true }), 0); } },
+    ], null);
+    return;
+  }
+  const pa = Number(s.purchaseAvg);
   const b = newEntry('batch', {
     batchType: 'processing', purchaseDate: s.purchaseDate || '', origin: s.origin || '',
     originOther: s.origin === 'Other' ? s.originOther.trim() : '', invoice: s.invoice.trim(), pasture: s.pasture || '',
     drug: s.drug || '', dose: doseFor(s.drug), treatAll: !!s.treatAll,
+    sex: s.sex === 'heifer' ? 'heifer' : 'steer', purchaseAvg: pa > 0 ? pa : null,
   });
   put(b);
   Object.assign(c, { running: true, batchId: b.id, startedAt: Date.now(), treatAll: !!s.treatAll, recent: [],
@@ -1468,20 +1647,23 @@ function batchList(main) {
   const bs = state.all.filter((e) => e.kind === 'batch').sort((a, b) => b.at - a.at);
   if (!bs.length) return;
   const missing = bs.filter((b) => b.batchType === 'processing' && !b.invoice).length;
+  const lots = bs.filter((b) => b.batchType === 'processing').length;
   main.append(h('section', { class: 'card' },
-    h('label', { class: 'lbl' }, `Groups this season (${bs.length})`),
-    missing && isAdmin() ? h('p', { class: 'small' }, `${missing} processing ${missing === 1 ? 'group has' : 'groups have'} no invoice # yet. Tap Edit to add it.`) : null,
+    h('label', { class: 'lbl' }, `Lots this season (${lots})${bs.length > lots ? ` · mass treatments (${bs.length - lots})` : ''}`),
+    missing && isAdmin() ? h('p', { class: 'small' }, `${missing} ${missing === 1 ? 'lot has' : 'lots have'} no invoice # yet. Tap Edit to add it.`) : null,
     h('div', { class: 'list' }, bs.map((b) => {
-      const n = batchCalves(b).length;
+      const calves = batchCalves(b);
+      const n = calves.length;
       const mine = isAdmin() || b.enteredBy === myEmail();
+      const lot = b.batchType === 'processing' ? lotSummary(b, calves, state.calves, { band: weightBand() }) : null;
       const title = b.batchType === 'processing'
-        ? `${originLabel(b) || 'Origin not set'} · ${n} calves`
+        ? `${originLabel(b) || 'Origin not set'} · ${n} calves${lot.tags ? ` · tags ${lot.tags.lo}–${lot.tags.hi}` : ''}`
         : `Mass treat · ${b.drug || 'drug ?'} · ${n} calves`;
       const sub = b.batchType === 'processing'
         ? [`Processed ${fmtDay(b.at)}`, b.purchaseDate ? `bought ${dateLabel(b.purchaseDate)}` : 'no purchase date', b.invoice ? `invoice ${b.invoice}` : 'no invoice #', b.pasture ? `→ ${b.pasture}` : ''].filter(Boolean).join(' · ')
         : [fmtDay(b.at), b.pasture ? `from ${b.pasture}` : '', nameOf(b.enteredBy)].filter(Boolean).join(' · ');
       return h('div', { class: 'batch-row' },
-        h('div', null, h('strong', null, title), h('div', { class: 'muted small' }, sub)),
+        h('div', null, h('strong', null, title), h('div', { class: 'muted small' }, sub), lot ? lotLines(lot) : null),
         h('div', { class: 'row' },
           b.batchType === 'processing' ? h('button', { class: 'btn small', onclick: () => continueBatch(b) }, 'Continue') : null,
           mine && b.batchType === 'processing' ? h('button', { class: 'btn small ghost', onclick: () => editBatch(b) }, 'Edit') : null,
@@ -1489,33 +1671,70 @@ function batchList(main) {
     }))));
 }
 
+// What a lot looked like at processing (never changes), and what's happened since.
+function lotLines(lot) {
+  const a = lot.atProcessing;
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const at = [
+    a.steers || lot.sex === 'steer' ? plural(a.steers, 'steer', 'steers') : '',
+    a.heifers || lot.sex === 'heifer' ? plural(a.heifers, 'heifer', 'heifers') : '',
+    a.bullsCut ? plural(a.bullsCut, 'bull cut', 'bulls cut') : '',
+    a.bullsMarked ? plural(a.bullsMarked, 'bull marked', 'bulls marked') : '',
+  ].filter(Boolean).join(' · ');
+  const since = [
+    a.bullsMarked ? `${lot.since.markedCut} of ${a.bullsMarked} marked ${a.bullsMarked === 1 ? 'bull' : 'bulls'} cut${lot.since.markedLeft ? ` · ${lot.since.markedLeft} still not cut` : ''}` : '',
+    lot.since.heifersFound ? `${plural(lot.since.heifersFound, 'heifer', 'heifers')} found later` : '',
+  ].filter(Boolean).join(' · ');
+  const w = lot.weights;
+  const wts = [
+    w.purchaseAvg ? `bought at ${Math.round(w.purchaseAvg)} lb avg` : '',
+    w.chuteAvg ? `chute avg ${Math.round(w.chuteAvg)} lb (${w.weighed - w.leftOut} weights${w.leftOut ? `, ${w.leftOut} left out` : ''})` : '',
+    lot.shrink !== null ? `shrink ${(lot.shrink * 100).toFixed(1)}%` : '',
+  ].filter(Boolean).join(' · ');
+  return h('div', { class: 'lot-lines small' },
+    lot.count ? h('div', null, h('span', { class: 'muted' }, 'At processing: '), at) : null,
+    since ? h('div', null, h('span', { class: 'muted' }, 'Since processing: '), since) : null,
+    wts ? h('div', null, h('span', { class: 'muted' }, 'Weights: '), wts) : null,
+    lot.tags && lot.tags.gaps > 0 ? h('div', { class: 'muted' }, `${lot.tags.gaps} tag numbers skipped in that range`) : null,
+    lot.missing.length ? h('div', { class: 'warn-text' }, `⚠ Missing ${lot.missing.join(' and ')}`) : null);
+}
+
 function editBatch(b) {
   let origin = b.origin || '';
   const date = h('input', { class: 'input', type: 'date', value: b.purchaseDate || '' });
   const other = h('input', { class: 'input', placeholder: 'Where from?', value: b.originOther || '' });
   const inv = h('input', { class: 'input', placeholder: 'Invoice #', value: b.invoice || '' });
+  const pavg = h('input', { class: 'input', inputmode: 'numeric', placeholder: 'Average purchase weight (lb)', value: b.purchaseAvg ? String(b.purchaseAvg) : '' });
+  let sex = b.sex === 'heifer' ? 'heifer' : 'steer';
+  const sexSel = h('select', { class: 'input', onchange: () => { sex = sexSel.value; } },
+    h('option', { value: 'steer', selected: sex === 'steer' }, 'Steers'), h('option', { value: 'heifer', selected: sex === 'heifer' }, 'Heifers'));
   let pasture = b.pasture || '';
   const sel = h('select', { class: 'input', onchange: () => { origin = sel.value; } },
     h('option', { value: '' }, 'Not set'),
     [...new Set([...origins(), origin].filter(Boolean))].map((o) => h('option', { value: o, selected: o === origin }, o)));
-  modal('Edit group', h('div', null,
-    h('p', { class: 'muted small' }, `Changes apply to all ${batchCalves(b).length} calves in this group.`),
+  modal('Edit lot', h('div', null,
+    h('p', { class: 'muted small' }, `Changes apply to all ${batchCalves(b).length} calves in this lot.`),
     h('label', { class: 'lbl' }, 'Purchase date'), date,
     h('label', { class: 'lbl' }, 'Bought from'), sel, other,
     h('label', { class: 'lbl' }, 'Invoice #'), inv,
+    h('label', { class: 'lbl' }, 'Average purchase weight (lb)'), pavg,
+    h('label', { class: 'lbl' }, 'Lot is'), sexSel,
     h('label', { class: 'lbl' }, 'Pasture they went to'), pastureSelect(pasture, (v) => { pasture = v; }, 'Not set')), [
     { label: 'Save', kind: 'primary', fn: () => {
-      put({ ...cleanEntry(b), purchaseDate: date.value, origin, originOther: origin === 'Other' ? other.value.trim() : '', invoice: inv.value.trim(), pasture, editedBy: myEmail(), editedAt: Date.now() });
-      toast('Group updated');
+      const pa = Number(pavg.value.replace(/[^\d.]/g, ''));
+      put({ ...cleanEntry(b), purchaseDate: date.value, origin, originOther: origin === 'Other' ? other.value.trim() : '', invoice: inv.value.trim(), pasture,
+        purchaseAvg: pa > 0 ? pa : null, sex, editedBy: myEmail(), editedAt: Date.now() });
+      toast('Lot updated');
     } },
   ]);
 }
 
 function undoBatch(b) {
   const list = batchCalves(b);
-  modal('Undo this group?', h('p', null, `Deletes the group and its ${list.length} calf records${b.batchType === 'processing' ? ' (weights and treatments from processing)' : ''}. Doctoring, implants and other weights aren't touched. This can't be undone.`), [
+  const what = b.batchType === 'processing' ? 'lot' : 'mass treatment';
+  modal(`Undo this ${what}?`, h('p', null, `Deletes the ${what} and its ${list.length} calf records${b.batchType === 'processing' ? ' (weights and treatments from processing)' : ''}. Doctoring, implants and other weights aren't touched. This can't be undone.`), [
     { label: `Delete ${list.length} records`, kind: 'danger', fn: () => {
-      Promise.all([...list, b].map(drop)).then(() => toast('Group deleted'));
+      Promise.all([...list, b].map(drop)).then(() => toast(`${cap(what)} deleted`));
       const c = chuteState();
       if (c.batchId === b.id) { c.running = false; saveChute(); }
       render();
@@ -1568,7 +1787,7 @@ function finishChute() {
   const n = c.job === 'process' && c.batchId ? batchCalves({ id: c.batchId }).length : (c.recent || []).length;
   c.running = false;
   c.form = null;
-  if (c.job === 'process' && c.process) c.process.startTag = '';
+  if (c.job === 'process' && c.process) Object.assign(c.process, { startTag: '', purchaseAvg: '' });
   saveChute();
   toast(`${JOB_NAME[c.job]} done · ${n} ${n === 1 ? 'calf' : 'calves'}`);
   render();
@@ -1578,7 +1797,7 @@ function finishChute() {
 function processStats(batchId) {
   const list = state.all.filter((e) => e.kind === 'process' && e.batchId === batchId);
   const temped = list.filter((e) => Number.isFinite(e.temp));
-  const hot = temped.filter((e) => e.temp > MASS_TEMP);
+  const hot = temped.filter((e) => e.temp > massTemp());
   return { done: list.length, temped: temped.length, hot: hot.length, treated: list.filter((e) => e.treatment).length };
 }
 
@@ -1590,7 +1809,7 @@ function renderChuteRunning(main, c) {
   let sub = '';
   if (job === 'process') {
     const b = batch || {};
-    sub = [originLabel(b), b.purchaseDate ? `bought ${dateLabel(b.purchaseDate)}` : '', b.pasture ? `→ ${b.pasture}` : ''].filter(Boolean).join(' · ');
+    sub = [b.sex === 'heifer' ? 'Heifers' : 'Steers', originLabel(b), b.purchaseDate ? `bought ${dateLabel(b.purchaseDate)}` : '', b.pasture ? `→ ${b.pasture}` : ''].filter(Boolean).join(' · ');
   } else if (job === 'implant') {
     title = c.implant.which;
     sub = c.implant.product;
@@ -1609,9 +1828,9 @@ function renderChuteRunning(main, c) {
     main.append(h('section', { class: 'card' },
       h('div', { class: 'stat-row' },
         h('div', null, h('div', { class: 'tile-v' }, st.done), h('div', { class: 'small' }, 'calves done')),
-        h('div', null, h('div', { class: 'tile-v' }, st.temped ? pct(st.hot, st.temped) : '–'), h('div', { class: 'small' }, `over ${MASS_TEMP.toFixed(1)}° (${st.hot} of ${st.temped} temped)`))),
+        h('div', null, h('div', { class: 'tile-v' }, st.temped ? pct(st.hot, st.temped) : '–'), h('div', { class: 'small' }, `over ${massTemp().toFixed(1)}° (${st.hot} of ${st.temped} temped)`))),
       !c.treatAll && st.temped >= 10 && share > MASS_SWITCH_SHARE && drug
-        ? h('div', { class: 'warn' }, `More than half are over ${MASS_TEMP.toFixed(1)}°F. `,
+        ? h('div', { class: 'warn' }, `More than half are over ${massTemp().toFixed(1)}°F. `,
           h('button', { class: 'btn small primary', onclick: () => { c.treatAll = true; f.treat = null; saveChute(); render(); } }, `Mass treat the rest with ${drug}`))
         : null,
       drug ? h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: c.treatAll || undefined, onchange: (e) => { c.treatAll = e.target.checked; f.treat = null; saveChute(); render(); } }),
@@ -1628,7 +1847,7 @@ function renderChuteRunning(main, c) {
     oninput: () => { tag.value = tag.value.replace(/\D/g, ''); f.tag = tag.value; saveChute(); showTagInfo(); },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('chuteWeight').focus(); } } });
   const weight = h('input', { class: 'input tagnum', id: 'chuteWeight', inputmode: 'decimal', autocomplete: 'off', placeholder: job === 'weigh' ? 'Weight (lb)' : 'Weight (lb), optional', value: f.weight,
-    oninput: () => { f.weight = weight.value; saveChute(); },
+    oninput: () => { f.weight = weight.value; saveChute(); drawWeightNote(); },
     onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); if (askTemp) document.getElementById('chuteTemp').focus(); else saveChuteCalf(); } } });
   const temp = askTemp ? h('input', { class: 'input temp', id: 'chuteTemp', inputmode: 'decimal', autocomplete: 'off', placeholder: 'Temp, optional (4.2 = 104.2)', value: f.temp,
     oninput: () => { f.temp = temp.value; saveChute(); drawTreat(); },
@@ -1636,13 +1855,29 @@ function renderChuteRunning(main, c) {
   const tagInfo = h('div', { id: 'chuteTagInfo', class: 'muted small' });
   const treatBox = h('div', { id: 'treatBox' });
   const bullBox = h('div', { id: 'bullBox', class: 'bull-row' });
-  // A bull at processing: mark him or cut him right here, without leaving the chute.
+  const weightNote = h('div', { id: 'weightNote' });
+  // Anything other than the lot's default (steers or heifers), tapped right here at the chute:
+  // a heifer (clip in), or a bull marked or cut. One at a time.
+  const otherSex = batch && batch.sex === 'heifer' ? ['steer', 'Steer'] : ['heifer', 'Heifer (clip in)'];
   function drawBull() {
     if (job !== 'process') return bullBox.replaceChildren();
-    bullBox.replaceChildren(...BULL_CHOICES.map(([k, label]) => h('button', {
-      class: 'chip bull' + (f.bull === k ? ' on' : ''), id: `bull-${k}`,
-      onclick: () => { f.bull = f.bull === k ? '' : k; saveChute(); drawBull(); },
-    }, f.bull === k ? `✓ ${label}` : label)));
+    const sexOn = f.sex === otherSex[0];
+    bullBox.replaceChildren(
+      h('button', { class: 'chip bull' + (sexOn ? ' on' : ''), id: `sex-${otherSex[0]}`,
+        onclick: () => { f.sex = sexOn ? '' : otherSex[0]; if (f.sex) f.bull = ''; saveChute(); drawBull(); } }, sexOn ? `✓ ${otherSex[1]}` : otherSex[1]),
+      ...BULL_CHOICES.map(([k, label]) => h('button', {
+        class: 'chip bull' + (f.bull === k ? ' on' : ''), id: `bull-${k}`,
+        onclick: () => { f.bull = f.bull === k ? '' : k; if (f.bull) f.sex = ''; saveChute(); drawBull(); },
+      }, f.bull === k ? `✓ ${label}` : label)));
+  }
+  // A weight far from the lot's typical weight is probably the scale (Dec 1 call).
+  function drawWeightNote() {
+    if (job !== 'process' || !batch) return weightNote.replaceChildren();
+    const w = readWeight(f.weight);
+    const sofar = batchCalves(batch).map((e) => e.weight).filter((x) => Number.isFinite(x) && x > 0);
+    const ref = Number(batch.purchaseAvg) > 0 ? Number(batch.purchaseAvg) : sofar.length >= 5 ? median(sofar) : null;
+    if (!ref || !Number.isFinite(w) || w <= 0 || !isOutlier(w, ref, weightBand())) return weightNote.replaceChildren();
+    weightNote.replaceChildren(h('p', { class: 'warn-text small' }, `⚠ ${w} lb is far from this lot (about ${Math.round(ref)} lb). Check the scale. If you save it, it's left out of the lot average.`));
   }
   function showTagInfo() {
     const n = cleanTagNum(f.tag || '');
@@ -1650,19 +1885,23 @@ function renderChuteRunning(main, c) {
     if (!n) return tagInfo.replaceChildren();
     if (!calf) return tagInfo.replaceChildren(job === 'process' ? '' : h('span', { class: 'warn-text' }, 'No record for this tag yet. It will be added.'));
     const bits = [calf.processedAt ? `processed ${fmtDay(calf.processedAt)}` : '', calf.lastWeight ? `last ${fmtLb(calf.lastWeight)}` : '', calf.status !== 'alive' ? calf.status.toUpperCase() : ''].filter(Boolean);
-    tagInfo.replaceChildren(job === 'process' && calf.processedAt ? h('span', { class: 'warn-text' }, `⚠ ${seasonTag(n)} was already processed ${fmtDay(calf.processedAt)}.`) : bits.join(' · '));
+    const flags = [
+      calf.bull === 'marked' && calf.status === 'alive' ? h('div', { class: 'alert-bull' }, `🐂 Bull, marked ${calf.bullMarkedAt ? fmtDay(calf.bullMarkedAt) : ''}, not cut yet.`) : null,
+      calf.heifer ? h('div', { class: 'alert-heifer' }, '♀ Heifer') : null,
+    ].filter(Boolean);
+    tagInfo.replaceChildren(job === 'process' && calf.processedAt ? h('span', { class: 'warn-text' }, `⚠ ${seasonTag(n)} was already processed ${fmtDay(calf.processedAt)}.`) : bits.join(' · '), ...flags);
   }
   function treatNow() {
     if (f.treat !== null && f.treat !== undefined) return f.treat;
     const t = readTemp(f.temp);
-    if (Number.isFinite(t)) return t > MASS_TEMP;
+    if (Number.isFinite(t)) return t > massTemp();
     return !!c.treatAll;
   }
   function drawTreat() {
     if (job !== 'process' || !drug) return treatBox.replaceChildren();
     const on = treatNow();
     const t = readTemp(f.temp);
-    const why = f.treat !== null && f.treat !== undefined ? '' : Number.isFinite(t) ? (t > MASS_TEMP ? ` (over ${MASS_TEMP.toFixed(1)}°)` : ` (${MASS_TEMP.toFixed(1)}° or under)`) : c.treatAll ? ' (mass treating)' : ' (no temp)';
+    const why = f.treat !== null && f.treat !== undefined ? '' : Number.isFinite(t) ? (t > massTemp() ? ` (over ${massTemp().toFixed(1)}°)` : ` (${massTemp().toFixed(1)}° or under)`) : c.treatAll ? ' (mass treating)' : ' (no temp)';
     treatBox.replaceChildren(h('button', { class: 'chip treat' + (on ? ' on' : ''), onclick: () => { f.treat = !on; saveChute(); drawTreat(); } },
       on ? `✓ Give ${drug}` : `No ${drug}`, h('span', { class: 'small' }, why)));
   }
@@ -1671,7 +1910,7 @@ function renderChuteRunning(main, c) {
   main.append(h('section', { class: 'card' },
     h('label', { class: 'lbl' }, 'Tag', seasonColor() ? h('span', { class: 'season-color' }, colorSwatch(seasonColor()), `${cap(seasonColor())} · ${season()}`) : null),
     tag, tagInfo,
-    h('label', { class: 'lbl' }, 'Weight'), weight,
+    h('label', { class: 'lbl' }, 'Weight'), weight, weightNote,
     askTemp ? [h('label', { class: 'lbl' }, 'Temperature °F'), temp] : null,
     treatBox, bullBox,
     h('div', { id: 'chuteError' }),
@@ -1680,6 +1919,7 @@ function renderChuteRunning(main, c) {
   showTagInfo();
   drawTreat();
   drawBull();
+  drawWeightNote();
 
   if (job === 'process' && c.batchId) bulkAdd(main, c, batch);
 
@@ -1717,7 +1957,8 @@ function saveChuteCalf(opts = {}) {
   if (c.job === 'process') {
     const batch = state.all.find((x) => x.id === c.batchId) || {};
     const treated = !!(batch.drug && f.treatNow && f.treatNow());
-    e = calfEntry('process', tag, { batchId: c.batchId, weight: w, temp: t, treatment: treated ? batch.drug : '', dose: treated ? doseFor(batch.drug) : '', ...(f.bull ? { bull: f.bull } : {}) });
+    e = calfEntry('process', tag, { batchId: c.batchId, weight: w, temp: t, treatment: treated ? batch.drug : '', dose: treated ? doseFor(batch.drug) : '',
+      ...(f.bull ? { bull: f.bull } : {}), ...(f.sex && !f.bull ? { sex: f.sex } : {}) });
   } else if (c.job === 'implant') {
     e = calfEntry('implant', tag, { which: c.implant.which, product: c.implant.product, weight: w });
   } else if (c.job === 'weigh') {
@@ -1728,7 +1969,7 @@ function saveChuteCalf(opts = {}) {
   put(e);
   c.recent = [{ id: e.id }, ...(c.recent || [])].slice(0, 15);
   const next = c.job === 'process' ? String(Number(tag) + 1) : '';
-  c.form = { tag: next, weight: '', temp: '', treat: null, bull: '' };
+  c.form = { tag: next, weight: '', temp: '', treat: null, bull: '', sex: '' };
   saveChute();
   render();
   return true;
@@ -1905,7 +2146,7 @@ function lifeLine(e) {
       const b = state.all.find((x) => x.id === e.batchId);
       const mass = b && b.batchType === 'mass';
       return { icon: mass ? '💉' : '🐂', title: mass ? `Mass treated: ${e.treatment}` : 'Processed',
-        sub: [w, Number.isFinite(e.temp) ? e.temp + '°' : '', !mass ? (e.treatment ? `got ${e.treatment}` : 'not treated') : 'no cowboy credited', BULL_LABEL[e.bull] || '', !mass && b ? originLabel(b) : ''].filter(Boolean).join(' · '), tag };
+        sub: [w, Number.isFinite(e.temp) ? e.temp + '°' : '', !mass ? (e.treatment ? `got ${e.treatment}` : 'not treated') : 'no cowboy credited', BULL_LABEL[e.bull] || '', e.sex ? cap(e.sex) : '', !mass && b ? originLabel(b) : ''].filter(Boolean).join(' · '), tag };
     }
     case 'implant': return { icon: '💊', title: `${e.which || 'Implant'} · ${e.product || 'product ?'}`, sub: w, tag };
     case 'weigh': return { icon: '⚖️', title: `Weighed ${w}`, sub: [e.stage, e.source === 'import' ? 'from scale file' : ''].filter(Boolean).join(' · '), tag };
@@ -1913,6 +2154,7 @@ function lifeLine(e) {
     case 'pull': return { icon: '🩺', title: `Pulled · ${e.treatment || '—'}`, sub: [e.temp ? e.temp + '°' : 'no temp', e.diagnosis, nameOf(e.pulledBy), e.location].filter(Boolean).join(' · '), tag };
     case 'death': return { icon: '☠️', title: `Died · ${e.cause || 'cause ?'}`, sub: [nameOf(e.pulledBy), e.location].filter(Boolean).join(' · '), tag };
     case 'move': return { icon: '➡️', title: `Moved to ${e.to}`, sub: `from ${e.from}`, tag };
+    case 'mark': return { icon: '♀', title: 'Heifer marked (clip in)', sub: [nameOf(e.pulledBy || e.enteredBy), e.location].filter(Boolean).join(' · '), tag };
     default: return { icon: '•', title: e.kind, sub: '', tag };
   }
 }
@@ -1929,6 +2171,12 @@ function lifeRow(e, { showTag = true } = {}) {
 }
 
 function editEvent(e) {
+  if (e.kind === 'mark') {
+    modal(`${seasonTag(e.tagNum)} · heifer marked`, h('p', { class: 'muted small' }, `Entered by ${nameOf(e.enteredBy)} · ${fmtWhen(e.at)}`), [
+      { label: 'Delete', kind: 'danger', fn: () => { drop(e); toast('Deleted'); setTimeout(render, 0); } },
+    ], 'Close');
+    return;
+  }
   const tag = h('input', { class: 'input', inputmode: 'numeric', value: e.tagNum || '' });
   const weight = h('input', { class: 'input', inputmode: 'decimal', placeholder: 'Weight (lb)', value: Number.isFinite(e.weight) ? String(e.weight) : '' });
   let product = e.product || '';
@@ -1944,10 +2192,14 @@ function editEvent(e) {
     extra.push(h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: treated || undefined, onchange: (ev) => { treated = ev.target.checked; } }), ` Got ${drug}`));
   }
   let bull = e.bull || '';
+  let sex = e.sex || '';
   if (e.kind === 'process' && !(b && b.batchType === 'mass')) {
     const row = h('div', { class: 'bull-row' });
-    const draw = () => row.replaceChildren(...BULL_CHOICES.map(([k, label]) => h('button', { class: 'chip bull' + (bull === k ? ' on' : ''),
-      onclick: () => { bull = bull === k ? '' : k; draw(); } }, bull === k ? `✓ ${label}` : label)));
+    const other = b && b.sex === 'heifer' ? ['steer', 'Steer'] : ['heifer', 'Heifer'];
+    const draw = () => row.replaceChildren(
+      h('button', { class: 'chip bull' + (sex === other[0] ? ' on' : ''), onclick: () => { sex = sex === other[0] ? '' : other[0]; if (sex) bull = ''; draw(); } }, sex === other[0] ? `✓ ${other[1]}` : other[1]),
+      ...BULL_CHOICES.map(([k, label]) => h('button', { class: 'chip bull' + (bull === k ? ' on' : ''),
+        onclick: () => { bull = bull === k ? '' : k; if (bull) sex = ''; draw(); } }, bull === k ? `✓ ${label}` : label)));
     draw();
     extra.push(row);
   }
@@ -1962,7 +2214,7 @@ function editEvent(e) {
       if (!weightOk(w)) { toast('That weight looks off'); return false; }
       const upd = { ...cleanEntry(e), tagNum: n, tagKey: tagKey(e.season, n), weight: w, editedBy: myEmail(), editedAt: Date.now() };
       if (e.kind === 'implant') upd.product = product;
-      if (e.kind === 'process') { upd.treatment = treated ? drug : ''; upd.dose = treated ? e.dose || doseFor(drug) : ''; upd.bull = bull; }
+      if (e.kind === 'process') { upd.treatment = treated ? drug : ''; upd.dose = treated ? e.dose || doseFor(drug) : ''; upd.bull = bull; upd.sex = sex; }
       put(upd);
       toast('Saved');
       setTimeout(render, 0);
@@ -2108,6 +2360,7 @@ function drawLookup(el) {
         fact('Gain since last weight', fmtAdg(calf.gain.sinceLast)),
         fact('Times pulled', String(calf.pulls.length)),
         calf.bull ? fact('Bull', cap(calf.bull)) : null,
+        calf.heifer ? fact('Heifer', calf.heiferAtChute ? 'at processing' : `marked ${fmtDay(calf.heiferAt)}`) : null,
         calf.massTreatments.length ? fact('Treated at processing / mass', calf.massTreatments.map((m) => `${m.treatment} ${fmtDay(m.at)}`).join(', ')) : null),
       calf.status === 'alive' ? actions : null),
     h('section', { class: 'card' },
@@ -2134,6 +2387,31 @@ function renderFeed(main) {
   const todays = feeds.filter((e) => e.at >= today).sort((a, b) => b.at - a.at);
   const fedToday = new Map();
   for (const f of todays) fedToday.set(f.pasture, (fedToday.get(f.pasture) || 0) + (Number(f.lbs) || 0));
+  // Yesterday, in the order it was fed: so whoever feeds today (the weekend driver) can follow it.
+  const yStart = startOfDay(today - 12 * 3600000);
+  const yest = feeds.filter((e) => e.at >= yStart && e.at < today).sort((a, b) => a.at - b.at);
+  const yBy = new Map();
+  for (const f of yest) {
+    const r = yBy.get(f.pasture) || { lbs: 0, times: [] };
+    r.lbs += Number(f.lbs) || 0;
+    r.times.push(f.at);
+    yBy.set(f.pasture, r);
+  }
+  const yTotal = yest.reduce((a, f) => a + (Number(f.lbs) || 0), 0);
+  main.append(h('details', { class: 'card yesterday', open: !todays.length || undefined },
+    h('summary', null, h('span', { class: 'lbl' }, `Yesterday's feeding, in order (${yest.length})`)),
+    yest.length
+      ? h('div', null,
+        h('div', { class: 'list' }, yest.map((f, i) => {
+          const per = lbsPerHead(f);
+          return h('div', { class: 'feed-step' },
+            h('span', { class: 'feed-n' }, String(i + 1)),
+            h('div', null,
+              h('div', null, h('strong', null, `${fmtTime(f.at)} · ${f.pasture}`), ` · ${Number(f.lbs) ? Number(f.lbs).toLocaleString() + ' lb' : '0 lb (no feed)'}`),
+              h('div', { class: 'muted small' }, [per ? `${per.toFixed(1)} lb/head` : '', f.head ? `${f.head} head` : '', nameOf(f.enteredBy)].filter(Boolean).join(' · '))));
+        })),
+        h('p', { class: 'small' }, h('strong', null, `${yTotal.toLocaleString()} lb`), ' total yesterday.'))
+      : h('p', { class: 'muted' }, 'Nothing was recorded yesterday.')));
   main.append(h('section', { class: 'card' },
     h('label', { class: 'lbl' }, 'Tap a pasture after you feed it'),
     h('div', { class: 'list' }, pastures().map((p) => {
@@ -2142,7 +2420,8 @@ function renderFeed(main) {
       const done = fedToday.has(p);
       return h('button', { class: 'entry pasture-btn' + (done ? ' fed' : ''), onclick: () => feedForm(p) },
         h('div', { class: 'entry-top' }, h('strong', null, p), h('span', { class: 'small' }, c === null || c === undefined ? 'not counted' : `${c} head`)),
-        done ? h('div', { class: 'small fed-line' }, lbs ? `✓ Fed today: ${lbs.toLocaleString()} lb` : '✓ No feed needed today (0 lb)') : null);
+        done ? h('div', { class: 'small fed-line' }, lbs ? `✓ Fed today: ${lbs.toLocaleString()} lb` : '✓ No feed needed today (0 lb)') : null,
+        yBy.has(p) ? h('div', { class: 'muted small' }, `Yesterday: ${yBy.get(p).lbs.toLocaleString()} lb at ${yBy.get(p).times.map(fmtTime).join(', ')}`) : null);
     }))));
   main.append(h('section', { class: 'card' },
     h('label', { class: 'lbl' }, `Fed today (${todays.length})`),
@@ -2299,7 +2578,7 @@ function download(text, what) {
 // ---------- reports: weight gain and feed ----------
 function renderGainReports(main) {
   const g = gainReport(state.calves, nameOf);
-  const fr = feedReport(state.all, rangeFor(state.reportRange));
+
   main.append(h('section', { class: 'card' },
     h('label', { class: 'lbl' }, 'Weight gain (whole season)'),
     g.calves
@@ -2312,14 +2591,100 @@ function renderGainReports(main) {
         h('tbody', null, rows.map((r) => h('tr', null, h('td', null, r.key), h('td', null, r.calves), h('td', null, r.adg.toFixed(2)), h('td', null, fmtLb(r.arrivalWeight))))))))) : null,
     h('p', { class: 'muted small' }, 'Lb/day is from the first weight to the latest one. Small groups swing a lot; look for big groups that differ.'),
     h('button', { class: 'btn', onclick: () => download(calfCSV(state.calves, nameOf), 'calves') }, 'Download one row per calf (CSV)')));
-  if (fr.size) {
-    main.append(h('section', { class: 'card' },
-      h('label', { class: 'lbl' }, 'Feed by pasture'),
-      h('div', { class: 'table-wrap' }, h('table', null,
-        h('thead', null, h('tr', null, ['Pasture', 'Lbs fed', 'Feedings', 'Lb/head per feeding'].map((c) => h('th', null, c)))),
-        h('tbody', null, [...fr.entries()].sort((a, b) => b[1].lbs - a[1].lbs).map(([p, r]) => h('tr', null,
-          h('td', null, p), h('td', null, Math.round(r.lbs).toLocaleString()), h('td', null, r.loads), h('td', null, r.headDays ? (r.lbs / r.headDays).toFixed(1) : '—'))))))));
+}
+
+// ---------- reports: feed chart ----------
+// Bars: what was fed each day (lb per head, or total lb). Line: 7-day moving average.
+// One chart for all pastures; pick a pasture to see its feeding times on the bars.
+// Pastures that look to be eating less get flagged on top (Dec 1 call).
+function renderFeedReport(main) {
+  const DAY = 86400000;
+  const feeds = state.all.filter((e) => e.kind === 'feed');
+  const card = h('section', { class: 'card', id: 'feedReport' }, h('label', { class: 'lbl' }, 'Feed'));
+  main.append(card);
+  if (!feeds.length) { card.append(h('p', { class: 'muted' }, 'No feed recorded yet.')); return; }
+  const range = currentRange();
+  const today = startOfDay(Date.now());
+  const end = range.to === Infinity ? today : startOfDay(range.to - 12 * 3600000);
+  const first = startOfDay(Math.min(...feeds.map((f) => f.at)));
+  let start = range.from > 0 ? startOfDay(range.from) : first;
+  start = Math.max(first, Math.min(start, end - 13 * DAY)); // at least two weeks, for the trend
+  start = Math.max(start, end - 59 * DAY); // at most 60 bars
+  const cnt = counts();
+  const withCattle = pastures().filter((p) => ((cnt.get(p) || {}).count || 0) > 0
+    || feeds.some((f) => f.pasture === p && f.at >= end - 6 * DAY));
+  const flags = feedFlags(state.all, withCattle, startOfDay(today - 12 * 3600000));
+  const sel = state.feedPasture && withCattle.includes(state.feedPasture) ? state.feedPasture : '';
+  const metric = state.feedMetric === 'lbs' ? 'lbs' : 'perHead';
+  if (flags.length) {
+    card.append(h('div', { class: 'warn' },
+      h('div', null, '⚠ Eating less? These pastures were under their 7-day average two days running:'),
+      h('div', { class: 'chips', style: { marginTop: '6px' } }, flags.map((fl) => h('button', { class: 'chip', onclick: () => { state.feedPasture = fl.pasture; state.feedMetric = 'perHead'; render(); setTimeout(() => { const el = document.getElementById('feedReport'); if (el) el.scrollIntoView({ block: 'start' }); }, 0); } },
+        `${fl.pasture}: ${fl.perHead.toFixed(1)} vs ${fl.avg.toFixed(1)} lb/head`)))));
   }
+  card.append(
+    h('div', { class: 'chips feed-pick' },
+      [['', 'All pastures'], ...withCattle.map((p) => [p, p])].map(([k, l]) =>
+        h('button', { class: 'chip' + (sel === k ? ' on' : '') + (flags.some((fl) => fl.pasture === k) ? ' flagged' : ''), onclick: () => { state.feedPasture = k; render(); } }, l))),
+    seg([['perHead', 'Lb per head'], ['lbs', 'Total lb']], metric, (k) => { state.feedMetric = k; render(); }));
+  const all = feedDays(state.all, { pasture: sel || null, from: start - 6 * DAY, to: end });
+  const ma = movingAvg(all, metric).slice(6);
+  const days = all.slice(6);
+  const box = h('div', { class: 'feed-chart' });
+  box.innerHTML = feedChartSVG(days, ma, metric, !!sel);
+  card.append(box,
+    h('p', { class: 'muted small' }, `Bars: ${metric === 'lbs' ? 'pounds fed' : 'pounds per head fed'} each day${sel ? ', with the feeding time on top' : ''}. Line: 7-day moving average. A day with nothing recorded is left blank; a "no feed needed" day is 0.`));
+  // The totals table for the picked range, as before.
+  const fr = feedReport(state.all, range);
+  if (fr.size) {
+    card.append(h('div', { class: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null, ['Pasture', 'Lbs fed', 'Feedings', 'Lb/head per feeding'].map((c) => h('th', null, c)))),
+      h('tbody', null, [...fr.entries()].sort((a, b) => b[1].lbs - a[1].lbs).map(([p, r]) => h('tr', null,
+        h('td', null, p), h('td', null, Math.round(r.lbs).toLocaleString()), h('td', null, r.loads), h('td', null, r.headDays ? (r.lbs / r.headDays).toFixed(1) : '—')))))));
+  }
+}
+
+function feedChartSVG(days, ma, metric, showTimes) {
+  const W = 360;
+  const H = 210;
+  const L = 34;
+  const R = 6;
+  const T = showTimes ? 34 : 14;
+  const B = 22;
+  const vals = days.map((d) => (metric === 'lbs' ? (d.fed ? d.lbs : null) : d.perHead));
+  const top = Math.max(1, ...vals.filter((v) => v !== null), ...ma.filter((v) => v !== null));
+  const nice = (() => { const p = 10 ** Math.floor(Math.log10(top)); const m = top / p; return (m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; })();
+  const slot = (W - L - R) / days.length;
+  const y = (v) => T + (H - T - B) * (1 - v / nice);
+  const fmtV = (v) => (v === 0 ? '0' : metric === 'lbs' ? (v >= 1000 ? `${Math.round(v / 100) / 10}k` : String(Math.round(v))) : v.toFixed(v < 10 ? 1 : 0));
+  const parts = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Feed chart" xmlns="http://www.w3.org/2000/svg">`];
+  for (const g of [0, 0.5, 1]) {
+    parts.push(`<line x1="${L}" x2="${W - R}" y1="${y(nice * g)}" y2="${y(nice * g)}" class="fgrid"/>`);
+    parts.push(`<text x="${L - 4}" y="${y(nice * g) + 4}" class="faxis" text-anchor="end">${fmtV(nice * g)}</text>`);
+  }
+  const step = Math.ceil(days.length / 10);
+  days.forEach((d, i) => {
+    const v = vals[i];
+    const x = L + i * slot;
+    if (v !== null) {
+      parts.push(`<rect x="${(x + slot * 0.15).toFixed(1)}" y="${y(v).toFixed(1)}" width="${(slot * 0.7).toFixed(1)}" height="${Math.max(0.5, y(0) - y(v)).toFixed(1)}" class="fbar"><title>${fmtDay(d.day)}: ${fmtV(v)}${metric === 'lbs' ? ' lb' : ' lb/head'}</title></rect>`);
+    }
+    if (showTimes && d.times.length) {
+      const t = fmtTime(d.times[0]).replace(/\s?([AP])M$/i, (m0, a) => a.toLowerCase());
+      const label = t + (d.times.length > 1 ? `+${d.times.length - 1}` : '');
+      const cx = x + slot / 2;
+      const ty = (v !== null ? y(v) : y(0)) - 4;
+      parts.push(`<text x="${cx.toFixed(1)}" y="${ty.toFixed(1)}" class="ftime" transform="rotate(-60 ${cx.toFixed(1)} ${ty.toFixed(1)})">${label}</text>`);
+    }
+    if (i % step === 0 || i === days.length - 1) parts.push(`<text x="${(x + slot / 2).toFixed(1)}" y="${H - 6}" class="faxis" text-anchor="middle">${new Date(d.day).getDate()}</text>`);
+  });
+  const pts = ma.map((v, i) => (v === null ? null : `${(L + i * slot + slot / 2).toFixed(1)},${y(v).toFixed(1)}`));
+  let run = [];
+  const flush = () => { if (run.length > 1) parts.push(`<polyline points="${run.join(' ')}" class="fma"/>`); run = []; };
+  pts.forEach((p) => { if (p) run.push(p); else flush(); });
+  flush();
+  parts.push('</svg>');
+  return parts.join('');
 }
 
 // ---------- boot ----------
@@ -2391,7 +2756,7 @@ export function boot(createStore) {
       }
     },
     onCrew: (crew) => { state.crew = crew; queue(); },
-    onSettings: (s) => { state.settings = s || {}; queue(); },
+    onSettings: (s) => { state.settings = s || {}; applyMode(); queue(); },
     onEntries: (list) => {
       // Old drug names (HR1 Draxxin, LR1 Bio-Mycin...) show under the new ones.
       state.allEntries = list.map(normalizeEntry);

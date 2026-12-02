@@ -24,7 +24,6 @@ export function hrIndex(treatment) {
 const hrOf = (e) => (Number.isInteger(e._hr) ? e._hr : hrIndex(e.treatment));
 
 export const drugName = (t) => (t && RENAMED[t]) || t || '';
-const T = TEMP_THRESHOLD.toFixed(1);
 
 /**
  * Shows entries saved under the old drug names (HR1 Draxxin, LR1 Bio-Mycin...) under the new
@@ -57,10 +56,13 @@ export function doseFrom(dosages, t) {
  * history: earlier entries for this tag (any order), excluding the one being edited.
  * form: { kind, temp (number|null), treatment, diagnosis }
  * prior: treatments given at the chute (processing or mass treatment) as { treatment, at }.
+ * opts.cutoff: the temp cutoff an admin set (More → Protocol); defaults to TEMP_THRESHOLD.
  *   They count as protocol steps (a Draxxin at processing is step 1), but never as pulls.
  * Returns { warnings: string[], suggestions: string[], suggestion: string, reason: string, dead: entry|null }
  */
-export function analyze(history, form, prior = []) {
+export function analyze(history, form, prior = [], opts = {}) {
+  const cut = Number.isFinite(opts.cutoff) ? opts.cutoff : TEMP_THRESHOLD;
+  const T = cut.toFixed(1);
   const pulls = history.filter((e) => e.kind === 'pull').sort((a, b) => a.at - b.at);
   const dead = history.find((e) => e.kind === 'death') || null;
   const warnings = [];
@@ -91,7 +93,7 @@ export function analyze(history, form, prior = []) {
     suggestions = [DIAG_DEFAULT[diag]];
     reason = `${diag} usually gets ${DIAG_DEFAULT[diag]}`;
   } else if (t !== null && Number.isFinite(t)) {
-    if (t < TEMP_THRESHOLD) {
+    if (t < cut) {
       suggestions = [CNT];
       reason = `Under ${T}°F`;
     } else if (prevHR < last) {
@@ -104,10 +106,10 @@ export function analyze(history, form, prior = []) {
 
   const i = hrIndex(form.treatment);
   if (t !== null && Number.isFinite(t)) {
-    if (i >= 0 && t < TEMP_THRESHOLD) {
+    if (i >= 0 && t < cut) {
       warnings.push(`${t}°F is under ${T}°F. Protocol says Check No Treatment.`);
     }
-    if (form.treatment === CNT && t >= TEMP_THRESHOLD) {
+    if (form.treatment === CNT && t >= cut) {
       warnings.push(`${t}°F is ${T}°F or higher. Protocol says treat.`);
     }
   }

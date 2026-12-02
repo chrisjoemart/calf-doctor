@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import {
   parseTagList, summarizeAll, pastureCounts, headMismatch, gainReport, parseCSV, guessColumns, readWeights,
   calvesInPasture, calfCSV, lbsPerHead, bullOf, feedReport, feedCSV,
+  lotSummary, nextTagAfter, isOutlier, feedDays, movingAvg, feedFlags,
 } from '../src/herd.js';
-import { tagKey } from '../src/util.js';
+import { tagKey, startOfDay as startOfDayLocal } from '../src/util.js';
 import { OUT_PASTURE } from '../src/constants.js';
 
 let failed = 0;
@@ -113,6 +114,58 @@ check('bull column in calf CSV', () => {
   assert.ok(i > 0);
   assert.equal(row.split(',')[i].replace(/"/g, ''), 'castrated');
 });
+
+// --- lots (Dec 1 call) ---
+{
+  const lotB = { id: 'L1', season: S, kind: 'batch', batchType: 'processing', purchaseDate: '2026-11-24', origin: 'Riverton', sex: 'steer', purchaseAvg: 400, at: day(3) };
+  const pe = (n, extra) => calf('process', n, day(3), { batchId: 'L1', ...extra });
+  const lotEntries = [lotB,
+    pe(1, { weight: 380 }), pe(2, { weight: 390, sex: 'heifer' }), pe(3, { weight: 410, bull: 'marked' }), pe(4, { weight: 400, bull: 'marked' }),
+    pe(5, { weight: 395, bull: 'castrated' }), pe(6, { weight: 800 }), pe(7, { weight: 200 }), pe(8, { weight: 100 }),
+    calf('pull', 3, day(9), { diagnosis: 'Bull Castrated', treatment: 'Castration – Bio-Mycin' }),
+    calf('mark', 1, day(10), { mark: 'heifer' }),
+  ];
+  const sums = summarizeAll(lotEntries);
+  const L = lotSummary(lotB, lotEntries.filter((e) => e.kind === 'process'), sums);
+  check('lot: tag range', () => assert.deepEqual(L.tags, { lo: 1, hi: 8, gaps: 0 }));
+  check('lot: counts at processing never change', () => assert.deepEqual(L.atProcessing, { steers: 4, heifers: 1, bullsCut: 1, bullsMarked: 2 }));
+  check('lot: marked bull cut later', () => assert.deepEqual(L.since, { markedCut: 1, markedLeft: 1, heifersFound: 1 }));
+  check('lot: 800 and 100 left out, 200 kept (Christian: half the average happens)', () => assert.equal(L.weights.leftOut, 2));
+  check('lot: chute average and shrink', () => {
+    assert.equal(Math.round(L.weights.chuteAvg), Math.round((380 + 390 + 410 + 400 + 395 + 200) / 6));
+    assert.ok(L.shrink > 0);
+  });
+  check('lot: nothing missing', () => assert.deepEqual(L.missing, []));
+  check('lot: missing origin flagged', () => assert.deepEqual(lotSummary({ ...lotB, origin: '' }, [], sums).missing, ['origin']));
+  check('outlier band', () => { assert.ok(isOutlier(800, 400)); assert.ok(!isOutlier(600, 400)); assert.ok(!isOutlier(200, 400)); assert.ok(isOutlier(100, 400)); });
+  check('outlier weight left out of gains', () => assert.equal(sums.get(tagKey(S, 6)).arrivalWeight, null));
+  check('heifer found later', () => { const c = sums.get(tagKey(S, 1)); assert.ok(c.heifer && !c.heiferAtChute); });
+  check('heifer at the chute', () => assert.ok(sums.get(tagKey(S, 2)).heiferAtChute));
+  check('marked bull date', () => assert.equal(sums.get(tagKey(S, 4)).bullMarkedAt, day(3)));
+  check('next tag after the last lot', () => assert.equal(nextTagAfter(lotEntries).next, 9));
+  check('heifer mark is not a pull', () => assert.equal(sums.get(tagKey(S, 1)).pulls.length, 0));
+}
+
+// --- feed by day ---
+{
+  const D0 = new Date(2026, 10, 1, 0, 0).getTime();
+  const at = (d, hr) => new Date(2026, 10, 1 + d, hr, 15).getTime();
+  const fe = (d, p, lbs, head, hr = 8) => ({ id: `f${d}${p}${hr}`, season: S, kind: 'feed', pasture: p, lbs, head, at: at(d, hr) });
+  const steady = [];
+  for (let d = 0; d < 14; d++) steady.push(fe(d, 'P1', 2000, 100), fe(d, 'P2', 1000, 50));
+  const fd = feedDays(steady, { from: D0, to: at(13, 0) });
+  check('feed days: one per calendar day', () => assert.equal(fd.length, 14));
+  check('feed days: all pastures lb/head', () => assert.equal(fd[0].perHead, 20));
+  check('feed days: one pasture', () => assert.equal(feedDays(steady, { pasture: 'P2', from: D0, to: D0 })[0].lbs, 1000));
+  check('moving average', () => assert.equal(movingAvg(fd)[13], 20));
+  const gap = feedDays([fe(0, 'P1', 2000, 100), fe(2, 'P1', 0, 100)], { from: D0, to: at(2, 0) });
+  check('day with nothing recorded is blank, 0 lb day is 0', () => { assert.equal(gap[1].fed, false); assert.equal(gap[1].perHead, null); assert.equal(gap[2].perHead, 0); });
+  const dropping = [...steady.filter((f) => !(f.pasture === 'P1' && f.at >= at(12, 0))), fe(12, 'P1', 1600, 100), fe(13, 'P1', 1400, 100)];
+  check('flag: two days under the average', () => assert.deepEqual(feedFlags(dropping, ['P1', 'P2'], startOfDayLocal(at(13, 0))).map((x) => x.pasture), ['P1']));
+  check('no flag when steady', () => assert.equal(feedFlags(steady, ['P1', 'P2'], startOfDayLocal(at(13, 0))).length, 0));
+  const oneDip = [...steady.filter((f) => !(f.pasture === 'P1' && f.at >= at(13, 0))), fe(13, 'P1', 1500, 100)];
+  check('no flag for one low day', () => assert.equal(feedFlags(oneDip, ['P1'], startOfDayLocal(at(13, 0))).length, 0));
+}
 
 if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
 console.log('\nall herd tests passed');

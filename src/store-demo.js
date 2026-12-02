@@ -116,10 +116,14 @@ function seedLifecycle({ season, settings, entries, rnd, today }) {
   const pastures = settings.locations;
   entries.push(base('count', today - 20 * D, { pasture: 'East pasture', count: 120 }));
   entries.push(base('move', today - 10 * D, { from: 'North pens', to: 'East pasture', count: 60, tags: [] }));
-  for (let d = 3; d >= 1; d--) {
-    for (const p of pastures) {
-      if (p === 'Home chute') continue;
-      entries.push(base('feed', today - d * D + 7 * 3600000, { enteredBy: 'luke@example.com', pasture: p, lbs: 2000 + Math.round(rnd() * 20) * 100, head: null, appHead: null, headMismatch: false }));
+  // Three weeks of feeding, in the same route order each day. River lot eats less the last two days.
+  const route = [['North pens', 390, 7.2], ['River lot', 450, 8.6], ['East pasture', 180, 10.1]].filter(([p]) => pastures.includes(p));
+  for (let d = 21; d >= 1; d--) {
+    for (const [p, head, hr] of route) {
+      let per = 17 + (21 - d) * 0.12 + (rnd() - 0.5) * 1.2;
+      if (p === 'River lot' && d <= 2) per -= 2.5 + d;
+      const at = today - d * D + Math.round((hr + rnd() * 0.4) * 3600000);
+      entries.push(base('feed', at, { enteredBy: 'luke@example.com', pasture: p, lbs: Math.round((per * head) / 50) * 50, head, appHead: head, headMismatch: false }));
     }
   }
 }

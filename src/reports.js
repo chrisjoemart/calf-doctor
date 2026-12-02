@@ -90,6 +90,7 @@ export function computeReport(entries, { from = 0, to = Infinity } = {}) {
 export function rangeFor(key, now = Date.now()) {
   const today = startOfDay(now);
   if (key === 'today') return { from: today, to: Infinity };
+  if (key === 'yesterday') return { from: startOfDay(today - 12 * 3600000), to: today };
   if (key === '7') return { from: today - 6 * 86400000, to: Infinity };
   return { from: 0, to: Infinity };
 }

@@ -29,6 +29,10 @@ async def main():
         await pg.fill('#startTag', '1001')
         await shot('l01-process-setup')
         await pg.click('text=Start processing')
+        await pg.wait_for_timeout(200)
+        # v0.7: tag 1001 doesn't follow the last lot (900), so the app asks first.
+        if await pg.locator('.modal button:has-text("Start anyway")').count():
+            await pg.click('.modal button:has-text("Start anyway")'); await pg.wait_for_timeout(300)
         await pg.wait_for_timeout(300)
         assert await pg.input_value('#chuteTag') == '1001'
         # weight, temp, Enter saves; tag goes up by one
@@ -67,7 +71,7 @@ async def main():
         await pg.fill('#tagNum', '1015')
         await pg.wait_for_timeout(200)
         panel = await pg.text_content('#tagPanel')
-        assert ': Draxxin' in panel and 'first treatment' in panel, panel
+        assert ': Draxxin' in panel and 'first pull' in panel, panel
         await shot('l06-doctor-mass-note', False)
         await pg.click('.brand')
 
