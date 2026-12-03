@@ -17,7 +17,7 @@ import {
   WEIGHT_BAND, isOutlier, median, lotSummary, nextTagAfter, feedDays, movingAvg, feedFlags,
 } from './herd.js';
 
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
 const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
 // Ask "still in this pasture?" on the first Doctor save after this long (Dec 1 call: cowboys
@@ -1790,7 +1790,8 @@ function finishChute() {
   const n = c.job === 'process' && c.batchId ? batchCalves({ id: c.batchId }).length : (c.recent || []).length;
   c.running = false;
   c.form = null;
-  if (c.job === 'process' && c.process) Object.assign(c.process, { startTag: '', purchaseAvg: '' });
+  // Each new lot starts by temping (Dec 3: the mass-treat box stayed ticked from the last lot and hid temps).
+  if (c.job === 'process' && c.process) Object.assign(c.process, { startTag: '', purchaseAvg: '', treatAll: false });
   saveChute();
   toast(`${JOB_NAME[c.job]} done · ${n} ${n === 1 ? 'calf' : 'calves'}`);
   render();
@@ -1825,6 +1826,7 @@ function renderChuteRunning(main, c) {
 
   // Processing: running count, temps, and the switch to mass treating.
   const drug = batch ? batch.drug : '';
+  if (job === 'process' && c.treatAll && !drug) { c.treatAll = false; saveChute(); }
   if (job === 'process') {
     const st = processStats(c.batchId);
     const share = st.temped ? st.hot / st.temped : 0;
@@ -1914,7 +1916,11 @@ function renderChuteRunning(main, c) {
     h('label', { class: 'lbl' }, 'Tag', seasonColor() ? h('span', { class: 'season-color' }, colorSwatch(seasonColor()), `${cap(seasonColor())} · ${season()}`) : null),
     tag, tagInfo,
     h('label', { class: 'lbl' }, 'Weight'), weight, weightNote,
-    askTemp ? [h('label', { class: 'lbl' }, 'Temperature °F'), temp] : null,
+    askTemp ? [h('label', { class: 'lbl' }, 'Temperature °F'), temp]
+      : job === 'process' ? [h('label', { class: 'lbl' }, 'Temperature °F'),
+        h('p', { class: 'muted small' }, `Off while mass treating every calf with ${drug}. `,
+          h('button', { class: 'btn small', id: 'tempsOn', onclick: () => { c.treatAll = false; f.treat = null; saveChute(); render(); } }, 'Take temps instead'))]
+      : null,
     treatBox, bullBox,
     h('div', { id: 'chuteError' }),
     h('button', { class: 'btn save', id: 'chuteSave', onclick: () => saveChuteCalf() }, sequential ? 'Save · next calf' : 'Save'),
