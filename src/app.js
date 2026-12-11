@@ -17,7 +17,7 @@ import {
   WEIGHT_BAND, isOutlier, median, lotSummary, nextTagAfter, feedDays, movingAvg, feedFlags,
 } from './herd.js';
 
-const VERSION = '0.8.1';
+const VERSION = '0.9.0';
 const BULL_CHOICES = [['marked', 'Bull marked'], ['castrated', 'Bull castrated']];
 const BULL_LABEL = { marked: 'Bull marked', castrated: 'Bull castrated' };
 // Ask "still in this pasture?" on the first Doctor save after this long (Dec 1 call: cowboys
@@ -484,6 +484,57 @@ function doseChart(open) {
     h('p', { class: 'muted small' }, isAdmin() ? 'Change these under More → Settings.' : 'Set by Christian.'));
 }
 
+// Kale's idea (Dec 10): after each answer, the Doctor screen moves on to the next thing
+// still blank, so nobody scrolls around hunting for it. Not while editing an old entry.
+let advancedAt = 0;
+let lastTapAt = 0;
+document.addEventListener('pointerdown', () => { lastTapAt = Date.now(); }, true);
+const PULL_STEPS = ['tag', 'diagnosis', 'temp', 'treatment', 'save'];
+const DEATH_STEPS = ['tag', 'diagnosis', 'herd', 'cause', 'description', 'save'];
+
+function stepBlank(step, f) {
+  if (step === 'tag') return !f.noTag && !f.tagNum;
+  if (step === 'diagnosis') return !f.diagnosis;
+  if (step === 'temp') return !f.noTemp && !String(f.temp || '').trim();
+  if (step === 'treatment') return !f.treatment;
+  if (step === 'herd') return herds().length > 0 && !f.herd;
+  if (step === 'cause') return !f.cause;
+  if (step === 'description') return !String(f.notes || '').trim();
+  return true;
+}
+
+function goNext(from) {
+  const f = state.form;
+  if (!f || state.view !== 'doctor' || state.editingId) return;
+  const steps = formKind(f) === 'death' ? DEATH_STEPS : PULL_STEPS;
+  const next = steps.slice(steps.indexOf(from) + 1).find((s) => stepBlank(s, f)) || 'save';
+  const el = document.querySelector(`[data-step="${next}"]`);
+  if (!el) return;
+  advancedAt = Date.now();
+  // Typed boxes get the keyboard; for chips, put the keyboard away so they're in sight.
+  const input = next === 'tag' ? document.getElementById('tagNum') : next === 'temp' ? document.getElementById('temp') : null;
+  const active = document.activeElement;
+  if (input) input.focus({ preventScroll: true });
+  else if (active && active !== document.body && active.blur) active.blur();
+  el.scrollIntoView({ behavior: 'smooth', block: next === 'save' ? 'end' : 'start' });
+}
+
+// Leaving a box with the keyboard's Done (not by tapping something else on the page).
+function nextOnDone(step, filled) {
+  return (e) => {
+    const box = e.target;
+    setTimeout(() => {
+      const now = Date.now();
+      if (!box.isConnected || !filled() || now - lastTapAt < 700 || now - advancedAt < 700) return;
+      const a = document.activeElement;
+      if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
+      goNext(step);
+    }, 80);
+  };
+}
+
+let tempTimer = 0;
+
 function renderDoctor(main) {
   if (!state.form) state.form = blankForm();
   const f = state.form;
@@ -533,21 +584,24 @@ function renderDoctor(main) {
 
   // Tag
   const num = h('input', { class: 'input tagnum', id: 'tagNum', inputmode: 'numeric', pattern: '[0-9]*', autocomplete: 'off', placeholder: 'Tag #', value: f.tagNum,
-    oninput: () => { num.value = num.value.replace(/\D/g, ''); f.tagNum = num.value; updateTagPanel(); } });
-  main.append(h('section', { class: 'card' },
+    enterkeyhint: 'next',
+    oninput: () => { num.value = num.value.replace(/\D/g, ''); f.tagNum = num.value; updateTagPanel(); },
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); goNext('tag'); } },
+    onblur: nextOnDone('tag', () => !!f.tagNum) });
+  main.append(h('section', { class: 'card', 'data-step': 'tag' },
     h('div', { class: 'lbl-row' }, h('label', { class: 'lbl' }, 'Tag',
       seasonColor() && !f.noTag ? h('span', { class: 'season-color' }, colorSwatch(seasonColor()), `${cap(seasonColor())} · ${season()}`) : null),
-      h('button', { class: 'chip notag' + (f.noTag ? ' on' : ''), onclick: () => { f.noTag = !f.noTag; if (f.noTag) f.tagNum = ''; render(); } }, f.noTag ? '✓ No tag' : 'No tag')),
+      h('button', { class: 'chip notag' + (f.noTag ? ' on' : ''), onclick: () => { f.noTag = !f.noTag; if (f.noTag) f.tagNum = ''; render(); if (f.noTag) goNext('tag'); } }, f.noTag ? '✓ No tag' : 'No tag')),
     f.noTag
       ? h('p', { class: 'muted' }, 'Saving without a tag. This calf won\'t show up in tag lookup or repull counts.')
       : num,
     h('div', { id: 'tagPanel' })));
 
   // Diagnosis
-  main.append(h('section', { class: 'card' },
+  main.append(h('section', { class: 'card', 'data-step': 'diagnosis' },
     h('label', { class: 'lbl' }, 'Diagnosis'),
     h('div', { class: 'chips' }, DIAGNOSES.map((d) =>
-      h('button', { class: 'chip' + (f.diagnosis === d ? ' on' : '') + (d === 'Death' ? ' danger' : ''), onclick: () => { f.diagnosis = f.diagnosis === d ? '' : d; render(); } }, d))),
+      h('button', { class: 'chip' + (f.diagnosis === d ? ' on' : '') + (d === 'Death' ? ' danger' : ''), onclick: () => { f.diagnosis = f.diagnosis === d ? '' : d; render(); if (f.diagnosis) goNext('diagnosis'); } }, d))),
     // A heifer found later: her own record, so it can go with any doctoring or on its own.
     kind === 'pull' && !editing && !f.noTag ? h('div', { class: 'heifer-box' },
       h('button', { class: 'chip heifer' + (f.heifer ? ' on' : ''), id: 'heiferChip', onclick: () => { f.heifer = !f.heifer; render(); } },
@@ -565,20 +619,35 @@ function renderDoctor(main) {
       preview.textContent = Number.isFinite(t) && String(t) !== temp.value.trim() ? `= ${t}°F` : '';
     };
     const temp = h('input', { class: 'input temp', id: 'temp', inputmode: 'decimal', autocomplete: 'off', placeholder: 'e.g. 4.2 = 104.2', value: f.temp,
-      oninput: () => { f.temp = temp.value; showPreview(); updateTagPanel(); },
+      enterkeyhint: 'next',
+      oninput: () => {
+        f.temp = temp.value; showPreview(); updateTagPanel();
+        // A whole reading ("4.2", "104.2") is done: move on after a short pause.
+        clearTimeout(tempTimer);
+        const t = normalizeTemp(temp.value);
+        if (/^\d{1,3}\.\d$/.test(temp.value.trim()) && Number.isFinite(t) && t >= 95 && t <= 110) {
+          tempTimer = setTimeout(() => { if (temp.isConnected && document.activeElement === temp) goNext('temp'); }, 900);
+        }
+      },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(tempTimer); goNext('temp'); } },
       // Only redraw when "4.2" became "104.2": redrawing on every blur swallowed a tap on a suggestion.
-      onblur: () => { const t = normalizeTemp(temp.value); if (Number.isFinite(t) && String(t) !== temp.value) { temp.value = String(t); f.temp = temp.value; showPreview(); updateTagPanel(); } } });
-    main.append(h('section', { class: 'card' },
+      onblur: (e) => {
+        clearTimeout(tempTimer);
+        const t = normalizeTemp(temp.value); if (Number.isFinite(t) && String(t) !== temp.value) { temp.value = String(t); f.temp = temp.value; showPreview(); updateTagPanel(); }
+        nextOnDone('temp', () => !!String(f.temp || '').trim())(e);
+      } });
+    main.append(h('section', { class: 'card', 'data-step': 'temp' },
       h('div', { class: 'lbl-row' }, h('label', { class: 'lbl' }, 'Temperature °F'),
-        h('button', { class: 'chip notemp' + (f.noTemp ? ' on' : ''), id: 'noTemp', onclick: () => { f.noTemp = !f.noTemp; if (f.noTemp) f.temp = ''; render(); } }, f.noTemp ? '✓ No temp' : 'No temp')),
+        h('button', { class: 'chip notemp' + (f.noTemp ? ' on' : ''), id: 'noTemp', onclick: () => { f.noTemp = !f.noTemp; if (f.noTemp) f.temp = ''; render(); if (f.noTemp) goNext('temp'); } }, f.noTemp ? '✓ No temp' : 'No temp')),
       f.noTemp
         ? h('p', { class: 'muted' }, 'Saving without a temperature.')
         : h('div', { class: 'temp-wrap' }, temp, preview)));
     showPreview();
-    main.append(h('section', { class: 'card' },
+    main.append(h('section', { class: 'card', 'data-step': 'treatment' },
       h('label', { class: 'lbl' }, 'Treatment'),
+      h('div', { id: 'treatHint' }),
       h('div', { class: 'chips' }, TREATMENTS.map((t) =>
-        h('button', { class: 'chip' + (f.treatment === t ? ' on' : '') + (t === CNT ? ' cnt' : ''), onclick: () => { f.treatment = f.treatment === t ? '' : t; render(); } }, t))),
+        h('button', { class: 'chip' + (f.treatment === t ? ' on' : '') + (t === CNT ? ' cnt' : ''), onclick: () => { f.treatment = f.treatment === t ? '' : t; render(); if (f.treatment) goNext('treatment'); } }, t))),
       doseBox(f.treatment),
       doseChart(false)));
   }
@@ -596,7 +665,7 @@ function renderDoctor(main) {
   main.append(h('div', { id: 'formError' }));
   // The pasture is part of the button so nobody saves a pull under the wrong one.
   const where = editing ? '' : state.location ? `📍 ${state.location}` : '📍 pick a pasture';
-  main.append(h('div', { class: 'save-row' },
+  main.append(h('div', { class: 'save-row', 'data-step': 'save' },
     h('button', { class: 'btn save' + (state.practice && !editing ? ' practice' : ''), id: 'saveBtn', onclick: () => save() },
       h('span', null, editing ? 'Save changes' : state.practice ? 'Save practice in' : 'Save in'), where ? h('span', { class: 'save-where' }, where) : null),
     editing && canEdit(editing) ? h('button', { class: 'btn danger', onclick: () => deleteEntry(editing) }, 'Delete') : null,
@@ -609,24 +678,24 @@ function renderDoctor(main) {
 
 function renderDeathFields(main, f, editing) {
   const hs = herds();
-  const herdSel = h('select', { class: 'input', onchange: () => { f.herd = herdSel.value; } },
+  const herdSel = h('select', { class: 'input', onchange: () => { f.herd = herdSel.value; if (f.herd) goNext('herd'); } },
     h('option', { value: '' }, 'Pick a herd…'),
     hs.map((x) => h('option', { value: x, selected: x === f.herd }, x)),
     f.herd && !hs.includes(f.herd) ? h('option', { value: f.herd, selected: true }, f.herd) : null,
     h('option', { value: 'Not sure', selected: f.herd === 'Not sure' }, 'Not sure'));
-  main.append(h('section', { class: 'card' },
+  main.append(h('section', { class: 'card', 'data-step': 'herd' },
     h('label', { class: 'lbl' }, 'Herd'), herdSel,
     hs.length ? null : h('p', { class: 'muted small' }, isAdmin() ? 'Add your herds under More → Settings.' : 'Christian hasn\'t set up the herd list yet.')));
 
-  main.append(h('section', { class: 'card' },
+  main.append(h('section', { class: 'card', 'data-step': 'cause' },
     h('label', { class: 'lbl' }, 'Cause of death'),
     h('div', { class: 'chips' }, CAUSES.map((c) =>
-      h('button', { class: 'chip' + (f.cause === c ? ' on' : ''), onclick: () => { f.cause = c; render(); } }, c))),
+      h('button', { class: 'chip' + (f.cause === c ? ' on' : ''), onclick: () => { f.cause = c; render(); goNext('cause'); } }, c))),
     h('p', { class: 'muted small' }, state.gps ? `GPS will be saved (±${state.gps.acc} m).` : 'GPS will be saved if the phone allows it.')));
 
   const desc = h('textarea', { class: 'input', rows: 4, placeholder: 'What you found: where, condition of the carcass, tracks, how long dead…', oninput: () => { f.notes = desc.value; } });
   desc.value = f.notes || '';
-  main.append(h('section', { class: 'card' }, h('label', { class: 'lbl' }, 'Description'), desc));
+  main.append(h('section', { class: 'card', 'data-step': 'description' }, h('label', { class: 'lbl' }, 'Description'), desc));
 
   // Photos and videos
   const picker = h('input', { type: 'file', accept: 'image/*,video/*', multiple: true, class: 'hidden-file',
@@ -722,10 +791,12 @@ function currentAnalysis() {
 function updateTagPanel() {
   const panel = document.getElementById('tagPanel');
   if (!panel) return;
+  const hint = document.getElementById('treatHint');
   const f = state.form;
   const key = currentKey();
   if (!key && !f.noTag) {
     panel.replaceChildren();
+    if (hint) hint.replaceChildren();
     return;
   }
   const { hist, a } = currentAnalysis();
@@ -761,17 +832,24 @@ function updateTagPanel() {
   if (calf && calf.heifer) {
     kids.push(h('div', { class: 'alert-heifer' }, `♀ Heifer${calf.heiferAtChute ? ', found at processing' : calf.heiferAt ? `, clipped ${fmtDay(calf.heiferAt)}` : ''}.`));
   }
-  if (a.suggestions.length && !a.suggestions.includes(f.treatment) && formKind(f) === 'pull') {
-    for (const sug of a.suggestions) {
-      const d = doseFor(sug);
-      kids.push(h('button', { class: 'suggest', onclick: () => { f.treatment = sug; render(); } },
-        h('span', null, 'Suggested: ', h('strong', null, sug)), h('span', { class: 'muted small' }, ` ${a.reason}.${d ? ' Dose: ' + d + '.' : ''} Tap to use.`)));
+  // Protocol advice shows under the tag and again at the top of the Treatment card,
+  // since the screen moves on past the tag once it's typed.
+  const advice = () => {
+    const out = [];
+    if (a.suggestions.length && !a.suggestions.includes(f.treatment) && formKind(f) === 'pull') {
+      for (const sug of a.suggestions) {
+        const d = doseFor(sug);
+        out.push(h('button', { class: 'suggest', onclick: () => { f.treatment = sug; render(); goNext('treatment'); } },
+          h('span', null, 'Suggested: ', h('strong', null, sug)), h('span', { class: 'muted small' }, ` ${a.reason}.${d ? ' Dose: ' + d + '.' : ''} Tap to use.`)));
+      }
+    } else if (!a.suggestions.length && a.reason) {
+      out.push(h('div', { class: 'muted small' }, a.reason));
     }
-  } else if (!a.suggestions.length && a.reason) {
-    kids.push(h('div', { class: 'muted small' }, a.reason));
-  }
-  if (a.warnings.length) kids.push(h('div', { class: 'warn' }, a.warnings.map((w) => h('div', null, '⚠ ', w)), h('div', { class: 'small' }, 'You can still save.')));
-  panel.replaceChildren(...kids);
+    if (a.warnings.length) out.push(h('div', { class: 'warn' }, a.warnings.map((w) => h('div', null, '⚠ ', w)), h('div', { class: 'small' }, 'You can still save.')));
+    return out;
+  };
+  panel.replaceChildren(...kids, ...advice());
+  if (hint) hint.replaceChildren(...(formKind(f) === 'pull' ? advice().filter((n) => n.tagName !== 'DIV' || n.classList.contains('warn')) : []));
 }
 
 function validate(f) {
@@ -1694,8 +1772,16 @@ function lotLines(lot) {
     w.chuteAvg ? `chute avg ${Math.round(w.chuteAvg)} lb (${w.weighed - w.leftOut} weights${w.leftOut ? `, ${w.leftOut} left out` : ''})` : '',
     lot.shrink !== null ? `shrink ${(lot.shrink * 100).toFixed(1)}%` : '',
   ].filter(Boolean).join(' · ');
+  const tr = lot.treated;
+  const share = (n) => (n === lot.count ? `all ${n}` : `${n} of ${lot.count}`);
+  const massed = [
+    tr.mass ? `${tr.drugs.join(', ')} at processing, ${share(tr.mass)}${tr.fever ? ` + ${tr.fever} for high temps` : ''}` : '',
+    ...tr.later.map((m) => `${m.drug} ${fmtDay(m.at)}, ${share(m.n)}`),
+  ].filter(Boolean);
+  const massMore = [...massed, !tr.mass && tr.fever ? `${tr.fever} treated for high temps at processing` : ''].filter(Boolean);
   return h('div', { class: 'lot-lines small' },
     lot.count ? h('div', null, h('span', { class: 'muted' }, 'At processing: '), at) : null,
+    lot.count ? h('div', { class: 'lot-mass' }, h('span', { class: 'muted' }, 'Mass treated: '), h('strong', null, massed.length ? 'Yes' : 'No'), massMore.length ? ` · ${massMore.join(' · ')}` : '') : null,
     since ? h('div', null, h('span', { class: 'muted' }, 'Since processing: '), since) : null,
     wts ? h('div', null, h('span', { class: 'muted' }, 'Weights: '), wts) : null,
     lot.tags && lot.tags.gaps > 0 ? h('div', { class: 'muted' }, `${lot.tags.gaps} tag numbers skipped in that range`) : null,

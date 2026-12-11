@@ -332,3 +332,8 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 .feed-chart .ftime { font-size: 9px; fill: #374151; }
 .batch-row > div:first-child { flex: 1 1 100%; }
 .batch-row > .row { margin-left: auto; }
+
+/* v0.9: the Doctor screen moves to the next blank box; leave room for the header and tab bar. */
+[data-step] { scroll-margin-top: calc(76px + env(safe-area-inset-top)); scroll-margin-bottom: calc(100px + env(safe-area-inset-bottom)); }
+#treatHint:not(:empty) { display: grid; gap: 8px; margin: 0 0 10px; }
+.lot-mass strong { font-weight: 700; }

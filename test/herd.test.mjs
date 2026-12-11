@@ -137,6 +137,21 @@ check('bull column in calf CSV', () => {
   });
   check('lot: nothing missing', () => assert.deepEqual(L.missing, []));
   check('lot: missing origin flagged', () => assert.deepEqual(lotSummary({ ...lotB, origin: '' }, [], sums).missing, ['origin']));
+  check('lot: not mass treated', () => assert.deepEqual(L.treated, { drugs: [], mass: 0, fever: 0, later: [] }));
+  {
+    // Christian (Dec 10): show on the lot whether it was mass treated.
+    const B2 = { id: 'L2', season: S, kind: 'batch', batchType: 'processing', at: day(3) };
+    const M = { id: 'M1', season: S, kind: 'batch', batchType: 'mass', drug: 'Baytril', at: day(8) };
+    const p2 = (n, extra) => calf('process', n, day(3), { batchId: 'L2', ...extra });
+    const ev = [B2, M,
+      p2(21, { temp: 104.6, treatment: 'Draxxin' }), p2(22, { temp: 102.1 }),
+      p2(23, { treatment: 'Draxxin' }), p2(24, { treatment: 'Draxxin' }),
+      calf('process', 21, day(8), { batchId: 'M1', treatment: 'Baytril' }), calf('process', 23, day(8), { batchId: 'M1', treatment: 'Baytril' }),
+      calf('process', 99, day(8), { batchId: 'M1', treatment: 'Baytril' })];
+    const T = lotSummary(B2, ev.filter((e) => e.kind === 'process' && e.batchId === 'L2'), summarizeAll(ev)).treated;
+    check('lot: mass treated at the chute vs. treated for a fever', () => { assert.equal(T.mass, 2); assert.equal(T.fever, 1); assert.deepEqual(T.drugs, ['Draxxin']); });
+    check('lot: later mass treatment counts only calves from this lot', () => assert.deepEqual(T.later, [{ drug: 'Baytril', at: day(8), n: 2 }]));
+  }
   check('outlier band', () => { assert.ok(isOutlier(800, 400)); assert.ok(!isOutlier(600, 400)); assert.ok(!isOutlier(200, 400)); assert.ok(isOutlier(100, 400)); });
   check('outlier weight left out of gains', () => assert.equal(sums.get(tagKey(S, 6)).arrivalWeight, null));
   check('heifer found later', () => { const c = sums.get(tagKey(S, 1)); assert.ok(c.heifer && !c.heiferAtChute); });

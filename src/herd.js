@@ -237,6 +237,27 @@ export function lotSummary(batch, calves, summaries, { band = WEIGHT_BAND, seaso
     }
     if (def !== 'heifer' && e.sex !== 'heifer' && s.heifer && !s.heiferAtChute) heifersFound++;
   }
+  // Mass treated? (Christian, Dec 10.) At the chute, a calf treated with no temp taken
+  // got it as part of the run (mass treat box, or a run of tags added at once); a calf
+  // treated after a temp got it for a fever. Later mass treatments of calves already here
+  // are other batches that included calves from this lot.
+  const treated = { drugs: [], mass: 0, fever: 0, later: [] };
+  const later = new Map();
+  for (const e of calves) {
+    if (e.treatment) {
+      if (Number.isFinite(e.temp)) treated.fever++; else treated.mass++;
+      if (!treated.drugs.includes(e.treatment)) treated.drugs.push(e.treatment);
+    }
+    const s = sum(e);
+    for (const m of (s && s.massTreatments) || []) {
+      if (!m.batchId || m.batchId === batch.id) continue;
+      const g = later.get(m.batchId) || { drug: m.treatment, at: m.at, tags: new Set() };
+      g.at = Math.min(g.at, m.at);
+      g.tags.add(cleanTagNum(e.tagNum));
+      later.set(m.batchId, g);
+    }
+  }
+  treated.later = [...later.values()].map((g) => ({ drug: g.drug, at: g.at, n: g.tags.size })).sort((a, b) => a.at - b.at);
   const purchaseAvg = Number(batch.purchaseAvg) > 0 ? Number(batch.purchaseAvg) : null;
   const ref = purchaseAvg || (weights.length >= 5 ? median(weights) : null);
   const kept = weights.filter((w) => !isOutlier(w, ref, band));
@@ -247,6 +268,7 @@ export function lotSummary(batch, calves, summaries, { band = WEIGHT_BAND, seaso
     tags: nums.length ? { lo: nums[0], hi: nums[nums.length - 1], gaps: nums[nums.length - 1] - nums[0] + 1 - nums.length } : null,
     atProcessing: at,
     since: { markedCut, markedLeft, heifersFound },
+    treated,
     weights: { purchaseAvg, chuteAvg, weighed: weights.length, leftOut: weights.length - kept.length, ref },
     shrink: purchaseAvg && chuteAvg ? 1 - chuteAvg / purchaseAvg : null,
     missing: [batch.purchaseDate ? '' : 'purchase date', batch.origin ? '' : 'origin'].filter(Boolean),
