@@ -51,6 +51,7 @@ async def main():
         if await pg.locator('.modal button:has-text("Start anyway")').count():
             await pg.click('.modal button:has-text("Start anyway")'); await pg.wait_for_timeout(300)
         for w in ['340', '350', '345']:
+            if w == '350': await pg.click('#sex-heifer')
             await pg.fill('#chuteWeight', w); await pg.press('#chuteWeight', 'Enter')
             await pg.fill('#chuteTemp', '2.1'); await pg.press('#chuteTemp', 'Enter'); await pg.wait_for_timeout(120)
         await pg.click('text=Finish'); await pg.wait_for_timeout(300)
@@ -62,10 +63,14 @@ async def main():
         print('lot 2:', ' '.join(lot2.split()))
         assert 'Mass treated: Yes · Draxxin at processing, 52 of 62 + 8 for high temps' in lot1, lot1
         assert 'Mass treated: No' in lot2, lot2
+        pill = pg.locator('.batch-row:has-text("3700") .lot-heifer')
+        assert await pill.count() == 1 and (await pill.text_content()).strip() == '♀ 1 heifer', await pill.count()
+        assert await pg.locator('.batch-row:has-text("3616") .lot-heifer').count() == 0
         await pg.locator('.batch-row >> nth=1').scroll_into_view_if_needed()
         await shot('n01-lot-mass-yes')
         await pg.locator('.batch-row >> nth=0').scroll_into_view_if_needed()
         await shot('n02-lot-mass-no')
+        await pg.locator('.batch-row:has-text("3700")').screenshot(path=f'{OUT}/n02b-lot-heifer.png')
 
         # --- Doctor: tag, Enter -> diagnosis; tap diagnosis -> temp box focused; "4.2" -> treatment; tap -> Save ---
         await blur(); await pg.wait_for_timeout(100); await pg.click('nav >> text=Doctor'); await pg.wait_for_timeout(300)

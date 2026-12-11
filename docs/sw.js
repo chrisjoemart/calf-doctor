@@ -1,6 +1,6 @@
 // Keeps the app opening with no signal. Data sync is handled by Firestore's own offline cache.
-const CACHE = 'calf-doctor-3dc0802c68';
-const SHELL = ["./","index.html","app.js?v=3dc0802c68","app.css?v=3dc0802c68","manifest.webmanifest","icon-192.png","icon-512.png","apple-touch-icon.png","inter.woff2"];
+const CACHE = 'calf-doctor-8992a3b6d2';
+const SHELL = ["./","index.html","app.js?v=8992a3b6d2","app.css?v=8992a3b6d2","manifest.webmanifest","icon-192.png","icon-512.png","apple-touch-icon.png","inter.woff2"];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

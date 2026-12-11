@@ -1756,16 +1756,19 @@ function batchList(main) {
 function lotLines(lot) {
   const a = lot.atProcessing;
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-  const at = [
+  // Heifers in a steer lot stand out in the heifer pink (Christian, Dec 10).
+  const heiferPill = (text) => h('span', { class: 'lot-heifer' }, `♀ ${text}`);
+  const dots = (parts) => parts.filter(Boolean).flatMap((x, i) => (i ? [' · ', x] : [x]));
+  const at = dots([
     a.steers || lot.sex === 'steer' ? plural(a.steers, 'steer', 'steers') : '',
-    a.heifers || lot.sex === 'heifer' ? plural(a.heifers, 'heifer', 'heifers') : '',
+    a.heifers || lot.sex === 'heifer' ? (lot.sex === 'heifer' ? plural(a.heifers, 'heifer', 'heifers') : heiferPill(plural(a.heifers, 'heifer', 'heifers'))) : '',
     a.bullsCut ? plural(a.bullsCut, 'bull cut', 'bulls cut') : '',
     a.bullsMarked ? plural(a.bullsMarked, 'bull marked', 'bulls marked') : '',
-  ].filter(Boolean).join(' · ');
-  const since = [
+  ]);
+  const since = dots([
     a.bullsMarked ? `${lot.since.markedCut} of ${a.bullsMarked} marked ${a.bullsMarked === 1 ? 'bull' : 'bulls'} cut${lot.since.markedLeft ? ` · ${lot.since.markedLeft} still not cut` : ''}` : '',
-    lot.since.heifersFound ? `${plural(lot.since.heifersFound, 'heifer', 'heifers')} found later` : '',
-  ].filter(Boolean).join(' · ');
+    lot.since.heifersFound ? heiferPill(`${plural(lot.since.heifersFound, 'heifer', 'heifers')} found later`) : '',
+  ]);
   const w = lot.weights;
   const wts = [
     w.purchaseAvg ? `bought at ${Math.round(w.purchaseAvg)} lb avg` : '',
@@ -1782,7 +1785,7 @@ function lotLines(lot) {
   return h('div', { class: 'lot-lines small' },
     lot.count ? h('div', null, h('span', { class: 'muted' }, 'At processing: '), at) : null,
     lot.count ? h('div', { class: 'lot-mass' }, h('span', { class: 'muted' }, 'Mass treated: '), h('strong', null, massed.length ? 'Yes' : 'No'), massMore.length ? ` · ${massMore.join(' · ')}` : '') : null,
-    since ? h('div', null, h('span', { class: 'muted' }, 'Since processing: '), since) : null,
+    since.length ? h('div', null, h('span', { class: 'muted' }, 'Since processing: '), since) : null,
     wts ? h('div', null, h('span', { class: 'muted' }, 'Weights: '), wts) : null,
     lot.tags && lot.tags.gaps > 0 ? h('div', { class: 'muted' }, `${lot.tags.gaps} tag numbers skipped in that range`) : null,
     lot.missing.length ? h('div', { class: 'warn-text' }, `⚠ Missing ${lot.missing.join(' and ')}`) : null);

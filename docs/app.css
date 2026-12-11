@@ -337,3 +337,4 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 [data-step] { scroll-margin-top: calc(76px + env(safe-area-inset-top)); scroll-margin-bottom: calc(100px + env(safe-area-inset-bottom)); }
 #treatHint:not(:empty) { display: grid; gap: 8px; margin: 0 0 10px; }
 .lot-mass strong { font-weight: 700; }
+.lot-heifer { display: inline-block; padding: 0 8px; border-radius: 999px; background: #fdf2f8; border: 1.5px solid #db2777; color: #9d174d; font-weight: 700; white-space: nowrap; }
